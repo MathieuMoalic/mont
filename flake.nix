@@ -342,7 +342,7 @@
             // lib.optionalAttrs (cfg.bleWatchMac != null) {MONT_BLE_WATCH_MAC = cfg.bleWatchMac;}
             // lib.optionalAttrs (cfg.usdaApiKey != null) {MONT_USDA_API_KEY = cfg.usdaApiKey;}
             // lib.optionalAttrs (cfg.llmApiKey != null) {MONT_LLM_API_KEY = cfg.llmApiKey;}
-            // lib.optionalAttrs (cfg.mkgmapJar != null) {MONT_MKGMAP_JAR = "${cfg.mkgmapJar}";};
+            lib.optionalAttrs (cfg.mkgmapJar != null) {MONT_MKGMAP_JAR = "${cfg.mkgmapJar}";};
 
           script = let
             passwordHashLoader =
