@@ -25,6 +25,12 @@ final ValueNotifier<DateTime> lastSyncCompleted = ValueNotifier(
   DateTime.fromMillisecondsSinceEpoch(0),
 );
 
+/// Current watch-sync phase, shown by the global sync banner in every tab.
+/// Null when idle; otherwise a short text like "fetching Hrv (round 2)" —
+/// transport phases come from the relay session, fetch detail from the
+/// server's progress events.
+final ValueNotifier<String?> syncPhase = ValueNotifier(null);
+
 Future<void> autoSyncIfTriggered() async {
   if (!kDebugMode) return;
   try {
@@ -367,6 +373,7 @@ class _RelaySession {
   int _framesSent = 0;
   int _fetchOk = 0;
   int _fetchErrors = 0;
+  Timer? _phasePublisher;
 
   _RelaySession(
     this.wsUrl,
@@ -385,6 +392,12 @@ class _RelaySession {
 
   Future<Map<String, dynamic>> run() async {
     _done = Completer<Map<String, dynamic>>();
+    syncPhase.value = _phase;
+    // Publish the current phase to the global banner (the server's fetch
+    // progress events also flow into _phase).
+    _phasePublisher = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (!_finished) syncPhase.value = _phase;
+    });
     try {
       final ws = WebSocketChannel.connect(Uri.parse(wsUrl));
       _ws = ws;
@@ -421,6 +434,10 @@ class _RelaySession {
         'phase': _phase,
       };
     } finally {
+      _phasePublisher?.cancel();
+      // Held sessions outlive their actions — keep the banner up while the
+      // watch is still held; otherwise the session is over.
+      if (_finished) syncPhase.value = null;
       await _cleanup();
     }
   }
@@ -507,6 +524,14 @@ class _RelaySession {
           _finish(ok: true, reason: 'shutdown:${cmd['reason'] ?? ''}');
         case 'session_busy':
           _finish(ok: false, reason: 'watch_busy');
+        case 'progress':
+          // Server-side detail for the global sync banner, e.g.
+          // "fetching Hrv (round 2)". Older servers never send it.
+          final text = cmd['text'] as String?;
+          if (text != null && text.isNotEmpty) {
+            _phase = text;
+            if (!_finished) syncPhase.value = _phase;
+          }
         case 'session_summary':
           // Server-side truth: a session can settle cleanly while every fetch
           // failed (watch not answering) — carry the counts into the outcome.

@@ -350,25 +350,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          if (_mapsReady == true) ...[
-            const Text(
-              'Watch maps',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          const Text(
+            'Watch maps',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
+          const SizedBox(height: 16),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.map_outlined),
+            title: const Text('Watch maps'),
+            subtitle: Text(
+              _mapsReady == false
+                  ? 'Upload a GPX route to the watch '
+                        '(map tiles unavailable on this server)'
+                  : 'Upload a GPX route to the watch — with or without map tiles',
             ),
-            const SizedBox(height: 16),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.map_outlined),
-              title: const Text('Watch maps'),
-              subtitle: const Text(
-                'Upload a GPX route to the watch — with or without map tiles',
-              ),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const WatchMapsScreen()),
-              ),
-            ),
-            const SizedBox(height: 32),
-          ],
+            onTap: () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const WatchMapsScreen())),
+          ),
+          const SizedBox(height: 32),
           if (_bleLog != null) ...[
             const SizedBox(height: 8),
             ExpansionTile(

@@ -258,7 +258,12 @@ async fn recv_write(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     char_prefix: &str,
 ) -> Vec<u8> {
-    let cmd = recv_cmd(ws).await;
+    let cmd = loop {
+        let cmd = recv_cmd(ws).await;
+        if cmd["k"] != "progress" {
+            break cmd;
+        }
+    };
     assert_eq!(
         cmd["k"], "write",
         "expected a write to {char_prefix}, got {cmd}"
@@ -438,11 +443,13 @@ async fn recv_chunked_write(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>)
     let mut dec = ChunkedDecoder::new();
     loop {
         let cmd = recv_cmd(ws).await;
+        if cmd["k"] == "progress" {
+            continue; // informational only (fetch banner)
+        }
         assert_eq!(cmd["k"], "write", "expected a write, got {cmd}");
         let char_uuid = cmd["char_uuid"].as_str().expect("char uuid").to_string();
         // The connect-init writes the phone time to the Current Time Service
-        // before any chunked traffic — accept and ignore it, along with the
-        // end-of-session release command.
+        // before any chunked traffic — accept and ignore it.
         if char_uuid.starts_with("00002a2b-") {
             continue;
         }
@@ -673,7 +680,10 @@ async fn ble_relay_fetches_and_stores_health_data() {
             break;
         }
         assert!(
-            cmd["k"] == "disconnect_device" || cmd["k"] == "write" || cmd["k"] == "session_summary",
+            cmd["k"] == "disconnect_device"
+                || cmd["k"] == "write"
+                || cmd["k"] == "session_summary"
+                || cmd["k"] == "progress",
             "unexpected frame before shutdown: {cmd}"
         );
     }
@@ -1103,7 +1113,10 @@ async fn ble_relay_imports_workout_with_route() {
             break;
         }
         assert!(
-            cmd["k"] == "disconnect_device" || cmd["k"] == "write" || cmd["k"] == "session_summary",
+            cmd["k"] == "disconnect_device"
+                || cmd["k"] == "write"
+                || cmd["k"] == "session_summary"
+                || cmd["k"] == "progress",
             "unexpected frame before shutdown: {cmd}"
         );
     }
@@ -1368,7 +1381,8 @@ async fn ble_relay_full_connect_init_before_fetch() {
             assert!(
                 cmd["k"] == "disconnect_device"
                     || cmd["k"] == "write"
-                    || cmd["k"] == "session_summary",
+                    || cmd["k"] == "session_summary"
+                    || cmd["k"] == "progress",
                 "unexpected frame before shutdown: {cmd}"
             );
         }

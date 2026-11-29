@@ -158,6 +158,11 @@ pub enum RelayCommand {
     /// connection before the server closes it, so the client can surface a
     /// truthful "watch busy" result instead of an auth collision.
     SessionBusy,
+    /// Human-readable progress line for the client's sync banner (current
+    /// fetch type and round). Purely informational; old clients log-and-ack.
+    Progress {
+        text: String,
+    },
     /// Sent just before the session ends so the client can report a truthful
     /// outcome: a session that settles can still have failed every fetch
     /// (watch not answering) — `ok`/`error` counts expose that.

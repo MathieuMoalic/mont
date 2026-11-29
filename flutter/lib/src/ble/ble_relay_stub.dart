@@ -11,6 +11,10 @@ final ValueNotifier<DateTime> lastSyncCompleted = ValueNotifier(
   DateTime.fromMillisecondsSinceEpoch(0),
 );
 
+/// Current watch-sync phase, shown by the global sync banner. Null when
+/// idle. Never set on this platform (no BLE).
+final ValueNotifier<String?> syncPhase = ValueNotifier(null);
+
 Future<void> autoSyncIfTriggered() async {}
 
 Future<String> startManualSync() async =>

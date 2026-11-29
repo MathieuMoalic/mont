@@ -1335,6 +1335,10 @@ impl Session {
         self.fetch_deadline = None;
         let Some(fetch_type) = self.fetch_queue.pop() else {
             tracing::info!("BLE session: all fetches done, settling");
+            self.send(RelayCommand::Progress {
+                text: "finishing up".to_string(),
+            })
+            .await;
             self.settled_at = Some(Instant::now());
             return;
         };
@@ -1372,6 +1376,10 @@ impl Session {
             store::utc_date(since),
             self.fetch_round + 1
         );
+        self.send(RelayCommand::Progress {
+            text: format!("fetching {fetch_type:?} (round {})", self.fetch_round + 1),
+        })
+        .await;
         self.fetch = Some(FetchTracker::new(fetch_type));
         self.phase = Phase::Fetching;
         self.fetch_deadline = Some(Instant::now() + FETCH_RESPONSE_TIMEOUT);
