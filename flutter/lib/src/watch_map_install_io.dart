@@ -67,6 +67,7 @@ class WatchMapInstaller {
             user: user,
             password: '',
           );
+
           await WatchWifi.ftpMkdirs(ftpId: ftpId, path: mapsDir);
 
           final entries = tempDir
@@ -80,6 +81,13 @@ class WatchMapInstaller {
                 .substring(tempDir.path.length + 1)
                 .replaceAll('\\', '/');
             log('Uploading $name ($done/${entries.length})…');
+            // Tiles live in per-region subdirectories (e.g. 11/1137/) — the
+            // watch's FTP only serves files in already-existing directories,
+            // so each tile's parent must be created before its upload.
+            final parentDir = name.contains('/')
+                ? '$mapsDir/${name.substring(0, name.lastIndexOf('/'))}'
+                : mapsDir;
+            await WatchWifi.ftpMkdirs(ftpId: ftpId!, path: parentDir);
             await WatchWifi.ftpUpload(
               ftpId: ftpId,
               localPath: file.path,
@@ -106,10 +114,6 @@ class WatchMapInstaller {
           'If it keeps failing, disable mobile data during the transfer.',
         );
       }
-
-      // Self-verify: list the remote tile dir so the log proves what's there.
-      final listed = await WatchWifi.ftpList(ftpId: ftpId!, path: mapsDir);
-      log('Watch $mapsDir now contains: ${listed.join(', ')}');
     } catch (e) {
       await _cleanup(netId: netId, ftpId: ftpId, log: log);
       rethrow;

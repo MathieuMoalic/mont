@@ -244,9 +244,18 @@ class WatchWifiPlugin(private val context: Context) : MethodChannel.MethodCallHa
             result.error("args", "local file missing: $localPath", null)
             return
         }
+        // The watch's FTP refuses STOR with an absolute multi-level path into
+        // a freshly-MKD'd directory (reply 450) — CWD into the directory and
+        // store by bare filename instead.
+        val remoteDir = remotePath.substringBeforeLast('/')
+        val fileName = remotePath.substringAfterLast('/')
         try {
+            if (!client.changeWorkingDirectory(remoteDir)) {
+                result.error("upload", "CWD $remoteDir failed (reply ${client.replyCode})", null)
+                return
+            }
             FileInputStream(file).use { input ->
-                if (!client.storeFile(remotePath, input)) {
+                if (!client.storeFile(fileName, input)) {
                     throw java.io.IOException("STOR failed (reply ${client.replyCode})")
                 }
             }
@@ -256,7 +265,7 @@ class WatchWifiPlugin(private val context: Context) : MethodChannel.MethodCallHa
             try {
                 client.enterLocalActiveMode()
                 FileInputStream(file).use { input ->
-                    if (!client.storeFile(remotePath, input)) {
+                    if (!client.storeFile(fileName, input)) {
                         throw java.io.IOException("STOR failed (reply ${client.replyCode})")
                     }
                 }
