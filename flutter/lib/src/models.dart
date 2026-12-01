@@ -42,6 +42,7 @@ class RunSummary {
   final double? weatherPrecipMm;
   final int? weatherCode;
   final int? calories;
+  final bool treadmill;
 
   RunSummary({
     required this.id,
@@ -60,6 +61,7 @@ class RunSummary {
     this.weatherPrecipMm,
     this.weatherCode,
     this.calories,
+    this.treadmill = false,
   });
 
   factory RunSummary.fromJson(Map<String, dynamic> j) => RunSummary(
@@ -79,6 +81,7 @@ class RunSummary {
     weatherPrecipMm: (j['weather_precip_mm'] as num?)?.toDouble(),
     weatherCode: (j['weather_code'] as num?)?.toInt(),
     calories: (j['calories'] as num?)?.toInt(),
+    treadmill: (j['treadmill'] as bool?) ?? false,
   );
 }
 
@@ -102,6 +105,7 @@ class RunDetail extends RunSummary {
     super.weatherPrecipMm,
     super.weatherCode,
     super.calories,
+    super.treadmill,
     required this.route,
   });
 
@@ -122,6 +126,7 @@ class RunDetail extends RunSummary {
     weatherPrecipMm: (j['weather_precip_mm'] as num?)?.toDouble(),
     weatherCode: (j['weather_code'] as num?)?.toInt(),
     calories: (j['calories'] as num?)?.toInt(),
+    treadmill: (j['treadmill'] as bool?) ?? false,
     route: (j['route'] as List)
         .map((e) => RunPoint.fromJson(e as Map<String, dynamic>))
         .toList(),

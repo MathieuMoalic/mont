@@ -309,12 +309,14 @@ class _RunsScreenState extends State<RunsScreen> {
                   return ListTile(
                     leading: isPr
                         ? const Icon(Icons.emoji_events, color: Colors.amber)
+                        : run.treadmill
+                        ? const Icon(Icons.directions_walk)
                         : const Icon(Icons.directions_run),
                     title: Text(
                       '${(run.distanceM / 1000).toStringAsFixed(2)} km  ·  ${_formatDuration(run.durationS)}',
                     ),
                     subtitle: Text(
-                      '${run.startedAt.toLocal().toString().substring(0, 16)}  ·  ${_formatPace(run)}',
+                      '${run.startedAt.toLocal().toString().substring(0, 16)}  ·  ${_formatPace(run)}${run.treadmill ? '  ·  treadmill' : ''}',
                     ),
                     trailing: Text(
                       run.avgHr != null ? '♥ ${run.avgHr}' : '',

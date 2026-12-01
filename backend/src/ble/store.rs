@@ -203,6 +203,7 @@ pub struct BleWorkout {
     pub avg_cadence: Option<i64>,
     pub avg_stride_m: Option<f64>,
     pub calories: Option<i64>,
+    pub treadmill: bool,
 }
 
 /// Insert or update a BLE-imported run (dedupe key: `source_file`).
@@ -216,18 +217,34 @@ pub struct BleWorkout {
 /// # Errors
 /// Propagates sqlx errors.
 pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<bool, sqlx::Error> {
-    let dupe: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM runs \
-         WHERE distance_m BETWEEN ? * 0.99 AND ? * 1.01 \
-           AND duration_s BETWEEN ? - 30 AND ? + 30 \
-         LIMIT 1",
-    )
-    .bind(workout.distance_m)
-    .bind(workout.distance_m)
-    .bind(workout.duration_s)
-    .bind(workout.duration_s)
-    .fetch_optional(pool)
-    .await?;
+    // Treadmill sessions have no GPS, so the distance differs from any
+    // watch-measured twin by more than the ±1% band — dedupe them only
+    // against other treadmill runs.
+    let dupe: Option<i64> = if workout.treadmill {
+        sqlx::query_scalar(
+            "SELECT id FROM runs \
+             WHERE treadmill = 1 \
+               AND duration_s BETWEEN ? - 30 AND ? + 30 \
+             LIMIT 1",
+        )
+        .bind(workout.duration_s)
+        .bind(workout.duration_s)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM runs \
+             WHERE distance_m BETWEEN ? * 0.99 AND ? * 1.01 \
+               AND duration_s BETWEEN ? - 30 AND ? + 30 \
+             LIMIT 1",
+        )
+        .bind(workout.distance_m)
+        .bind(workout.distance_m)
+        .bind(workout.duration_s)
+        .bind(workout.duration_s)
+        .fetch_optional(pool)
+        .await?
+    };
     if let Some(id) = dupe {
         tracing::info!(
             "BLE session: run matches existing run {id} (same distance+duration) — skipping insert"
@@ -236,8 +253,8 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
     }
     sqlx::query(
         "INSERT INTO runs \
-         (started_at, duration_s, distance_m, avg_hr, max_hr, avg_cadence, avg_stride_m, calories, source_file) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         (started_at, duration_s, distance_m, avg_hr, max_hr, avg_cadence, avg_stride_m, calories, source_file, treadmill) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(source_file) WHERE source_file IS NOT NULL DO UPDATE SET \
            started_at    = excluded.started_at, \
            duration_s    = excluded.duration_s, \
@@ -246,7 +263,8 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
            max_hr        = excluded.max_hr, \
            avg_cadence   = excluded.avg_cadence, \
            avg_stride_m  = excluded.avg_stride_m, \
-           calories      = excluded.calories",
+           calories      = excluded.calories, \
+           treadmill     = excluded.treadmill",
     )
     .bind(&workout.started_at)
     .bind(workout.duration_s)
@@ -257,6 +275,7 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
     .bind(workout.avg_stride_m)
     .bind(workout.calories)
     .bind(&workout.source_file)
+    .bind(workout.treadmill)
     .execute(pool)
     .await?;
     Ok(true)

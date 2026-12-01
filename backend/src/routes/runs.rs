@@ -27,6 +27,7 @@ pub struct RunSummary {
     pub weather_precip_mm: Option<f64>,
     pub weather_code: Option<i64>,
     pub calories: Option<i64>,
+    pub treadmill: bool,
 }
 
 #[derive(Serialize)]
@@ -45,6 +46,7 @@ pub struct RunDetail {
     pub weather_precip_mm: Option<f64>,
     pub weather_code: Option<i64>,
     pub calories: Option<i64>,
+    pub treadmill: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -387,7 +389,7 @@ pub async fn import_run(
           weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING id, started_at, duration_s, distance_m, elevation_gain_m, avg_hr, max_hr, notes, is_invalid, \
-                   avg_cadence, avg_stride_m, weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories",
+                   avg_cadence, avg_stride_m, weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories, treadmill",
     )
     .bind(&parsed.started_at)
     .bind(parsed.duration_s)
@@ -417,7 +419,7 @@ pub async fn list_runs(
 ) -> AppResult<Json<Vec<RunSummary>>> {
     let runs = sqlx::query_as::<_, RunSummary>(
         "SELECT id, started_at, duration_s, distance_m, elevation_gain_m, avg_hr, max_hr, notes, is_invalid, \
-                avg_cadence, avg_stride_m, weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories \
+                avg_cadence, avg_stride_m, weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories, treadmill \
          FROM runs ORDER BY started_at DESC LIMIT ? OFFSET ?",
     )
     .bind(pagination.limit)
@@ -449,12 +451,13 @@ pub async fn get_run(
         weather_precip_mm: Option<f64>,
         weather_code: Option<i64>,
         calories: Option<i64>,
+        treadmill: bool,
     }
 
     let row = sqlx::query_as::<_, RunRow>(
         "SELECT id, started_at, duration_s, distance_m, elevation_gain_m, \
                 avg_hr, max_hr, notes, route_json, \
-                weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories \
+                weather_temp_c, weather_wind_kph, weather_precip_mm, weather_code, calories, treadmill \
          FROM runs WHERE id = ?",
     )
     .bind(id)
@@ -482,6 +485,7 @@ pub async fn get_run(
         weather_precip_mm: row.weather_precip_mm,
         weather_code: row.weather_code,
         calories: row.calories,
+        treadmill: row.treadmill,
     }))
 }
 
@@ -538,6 +542,125 @@ pub(crate) struct ParsedRawDetailsRun {
     pub(crate) avg_cadence: Option<i64>,
     pub(crate) avg_stride_m: Option<f64>,
     pub(crate) route: Vec<RoutePoint>,
+}
+
+/// A treadmill (GPS-less) workout decoded from the same raw-details payload.
+///
+/// Structure (reverse-engineered from a real Cheetah Pro payload):
+///
+/// - TLV 1 (12 B): checkpoint timestamp ("local-as-UTC" ms), ~every 33 s
+/// - TLV 5 (8 B): per-second sample `[window-offset-ms i16, cadence-spm i16,
+///   in-window-distance-m i16, speed (dm/s? constant) i16]`
+/// - TLV 8 (3 B): sparse `[window-offset-ms i16, hr u8]`
+///
+/// Distance resets at each checkpoint, so total distance = Σ per-window max.
+#[derive(Debug, Serialize)]
+pub struct ParsedTreadmillRun {
+    /// First checkpoint timestamp ("local-as-UTC" seconds).
+    pub start_epoch: i64,
+    /// End-to-end duration from first checkpoint to last sample.
+    pub duration_s: i64,
+    pub distance_m: i64,
+    pub avg_hr: Option<i64>,
+    pub max_hr: Option<i64>,
+    pub avg_cadence: Option<i64>,
+}
+
+/// Decode a GPS-less (treadmill) raw-details payload.
+///
+/// Returns `None` when the payload contains GPS TLVs (type 2/3) or lacks the
+/// checkpoint/sample structure — callers try the GPS
+/// [`parse_zeppos_raw_details_bin`] parser first and use this as fallback.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmillRun> {
+    let mut idx = 0usize;
+    let mut first_ts_ms: Option<i64> = None;
+    let mut ckpt_ts_ms: Option<i64> = None;
+    let mut last_abs_ms: Option<i64> = None;
+    let mut window_dist_m = 0i64;
+    let mut total_dist_m = 0i64;
+    let mut cadences: Vec<i64> = Vec::new();
+    let mut hrs: Vec<i64> = Vec::new();
+
+    while idx + 2 <= data.len() {
+        let type_code = data[idx];
+        let len = usize::from(data[idx + 1]);
+        idx += 2;
+        if idx + len > data.len() {
+            break;
+        }
+        let slice = &data[idx..idx + len];
+        idx += len;
+        match (type_code, len) {
+            (1, 12) => {
+                let ts = i64::from_le_bytes([
+                    slice[4], slice[5], slice[6], slice[7], slice[8], slice[9], slice[10],
+                    slice[11],
+                ]);
+                if first_ts_ms.is_none() {
+                    first_ts_ms = Some(ts);
+                }
+                // close the previous distance window
+                total_dist_m += window_dist_m;
+                window_dist_m = 0;
+                ckpt_ts_ms = Some(ts);
+            }
+            (2, 20) | (3, 8) => return None, // GPS present — not a treadmill payload
+            (5, 8) => {
+                let off_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
+                let cadence = i64::from(i16::from_le_bytes([slice[2], slice[3]]));
+                let dist_m = i64::from(i16::from_le_bytes([slice[4], slice[5]]));
+                window_dist_m = window_dist_m.max(dist_m);
+                if cadence > 0 {
+                    cadences.push(cadence);
+                }
+                if let Some(ckpt) = ckpt_ts_ms {
+                    let abs = ckpt + off_ms;
+                    last_abs_ms = Some(last_abs_ms.map_or(abs, |prev: i64| prev.max(abs)));
+                }
+            }
+            (8, 3) => {
+                let off_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
+                if let Some(ckpt) = ckpt_ts_ms {
+                    let abs = ckpt + off_ms;
+                    last_abs_ms = Some(last_abs_ms.map_or(abs, |prev: i64| prev.max(abs)));
+                }
+                hrs.push(i64::from(slice[2]));
+            }
+            _ => {}
+        }
+    }
+    total_dist_m += window_dist_m;
+
+    let start_epoch = first_ts_ms?.div_euclid(1000);
+    let last_abs = last_abs_ms?;
+    let duration_s = (last_abs - first_ts_ms?).div_euclid(1000);
+    // Sanity: a real session spans at least a minute and a kilometre-ish;
+    // garbage payloads decode to tiny/absurd numbers.
+    if duration_s < 60 || total_dist_m < 500 {
+        return None;
+    }
+    let avg_hr = if hrs.is_empty() {
+        None
+    } else {
+        Some(hrs.iter().sum::<i64>() / i64::try_from(hrs.len()).unwrap_or(1))
+    };
+    let max_hr = hrs.iter().max().copied();
+    let avg_cadence = if cadences.is_empty() {
+        None
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        Some(cadences.iter().sum::<i64>() / i64::try_from(cadences.len()).unwrap_or(1))
+    };
+    Some(ParsedTreadmillRun {
+        start_epoch,
+        duration_s,
+        distance_m: total_dist_m,
+        avg_hr,
+        max_hr,
+        avg_cadence,
+    })
 }
 
 /// Estimate calories for a run: HR-based (Keytel formula scaled to match

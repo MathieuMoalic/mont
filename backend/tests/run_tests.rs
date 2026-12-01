@@ -369,6 +369,7 @@ async fn ble_run_import_skips_duplicate_of_existing_run() {
         avg_cadence: None,
         avg_stride_m: None,
         calories: None,
+        treadmill: false,
     };
     let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
         .await
@@ -389,6 +390,7 @@ async fn ble_run_import_skips_duplicate_of_existing_run() {
         avg_cadence: None,
         avg_stride_m: None,
         calories: None,
+        treadmill: false,
     };
     let inserted = mont::ble::store::upsert_ble_run(&app.pool, &fresh)
         .await
@@ -396,4 +398,60 @@ async fn ble_run_import_skips_duplicate_of_existing_run() {
     assert!(inserted, "a new run must insert");
     let runs: Vec<serde_json::Value> = app.get("/runs?limit=500").await.json().await.unwrap();
     assert_eq!(runs.len(), 2);
+}
+
+#[test]
+fn treadmill_details_payload_decodes() {
+    let data = std::fs::read("tests/fixtures/treadmill_details.bin").expect("fixture");
+    let parsed = mont::routes::runs::parse_zeppos_treadmill_details_bin(&data)
+        .expect("real treadmill payload should decode");
+
+    // Values from the captured session (2026-12-01, ~51 min on the treadmill).
+    assert_eq!(parsed.distance_m, 10028, "distance");
+    assert!(
+        (3040..=3060).contains(&parsed.duration_s),
+        "duration {} s",
+        parsed.duration_s
+    );
+    let cadence = parsed.avg_cadence.expect("cadence");
+    assert!((170..=180).contains(&cadence), "avg cadence {cadence}");
+    let hr = parsed.avg_hr.expect("avg hr");
+    assert!((135..=150).contains(&hr), "avg hr {hr}");
+    assert_eq!(parsed.max_hr, Some(165), "max hr");
+}
+
+#[tokio::test]
+async fn treadmill_import_stores_flagged_run_without_route() {
+    let app = common::TestApp::spawn().await;
+    let workout = mont::ble::store::BleWorkout {
+        source_file: "ble-2026-12-01T17:13:42Z".to_string(),
+        started_at: "2026-12-01T17:13:42Z".to_string(),
+        duration_s: 3052,
+        distance_m: 10028.0,
+        avg_hr: Some(142),
+        max_hr: Some(165),
+        avg_cadence: Some(176),
+        avg_stride_m: None,
+        calories: Some(650),
+        treadmill: true,
+    };
+    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
+        .await
+        .unwrap();
+    assert!(inserted);
+
+    // route stays empty (heatmap skips it), treadmill flag set
+    let (route, treadmill): (String, bool) =
+        sqlx::query_as("SELECT route_json, treadmill FROM runs")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(route, "[]");
+    assert!(treadmill);
+
+    // a second identical treadmill session dedupes instead of duplicating
+    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
+        .await
+        .unwrap();
+    assert!(!inserted, "duplicate treadmill session must be skipped");
 }

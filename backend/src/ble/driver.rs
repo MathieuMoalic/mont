@@ -1713,6 +1713,101 @@ impl Session {
         Ok(())
     }
 
+    /// GPS-less details payload: import a treadmill run (checkpoint/sample
+    /// structure); unknown formats are dumped in full for analysis. The
+    /// treadmill ack keeps the summary re-fetchable until the DB pointer
+    /// passes it.
+    async fn store_treadmill_workout(&mut self, payload: &[u8]) -> Result<(), String> {
+        let Some(treadmill) = crate::routes::runs::parse_zeppos_treadmill_details_bin(payload)
+        else {
+            use std::fmt::Write as _;
+            let mut hex_all = String::new();
+            for b in payload.iter().take(65_536) {
+                let _ = write!(hex_all, "{b:02x}");
+            }
+            tracing::info!(
+                "BLE session: undecodable details payload ({} bytes): {}",
+                payload.len(),
+                hex_all
+            );
+            return Ok(());
+        };
+        let start = treadmill.start_epoch;
+        let end = start + treadmill.duration_s;
+        // the watch's filter is day-granular: a workout ending today is
+        // re-sent on every request that touches today — jump past it
+        if end <= self.workout_round_base {
+            let next_day = (end.div_euclid(86_400) + 1) * 86_400;
+            tracing::info!(
+                "BLE session: re-sent known treadmill workout (end {} <= since {}) — jumping to {}",
+                store::utc_date(end),
+                store::utc_date(self.workout_round_base),
+                store::utc_date(next_day)
+            );
+            self.fetch_since = next_day;
+            store::update_sync_state(
+                &self.state.pool,
+                FetchType::SportsDetails.id(),
+                self.fetch_since,
+                ACK_KEEP_DATA,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            self.fetch_results.push(json!({
+                "type": FetchType::SportsDetails.id(),
+                "status": "duplicate",
+                "treadmill": true,
+            }));
+            return Ok(());
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let distance_m = treadmill.distance_m as f64;
+        tracing::info!(
+            "BLE session: treadmill workout: start={} duration={}s distance={}m hr={:?}/{} cadence={:?}",
+            store::utc_date(start),
+            treadmill.duration_s,
+            treadmill.distance_m,
+            treadmill.avg_hr,
+            treadmill.max_hr.unwrap_or(0),
+            treadmill.avg_cadence
+        );
+        let workout = store::BleWorkout {
+            source_file: format!("ble-{}", store::rfc3339_utc(start)),
+            started_at: store::rfc3339_utc(start),
+            duration_s: treadmill.duration_s,
+            distance_m,
+            avg_hr: treadmill.avg_hr,
+            max_hr: treadmill.max_hr,
+            avg_cadence: treadmill.avg_cadence,
+            avg_stride_m: None,
+            calories: crate::routes::runs::estimate_calories(
+                distance_m,
+                treadmill.duration_s,
+                treadmill.avg_hr,
+            ),
+            treadmill: true,
+        };
+        store::upsert_ble_run(&self.state.pool, &workout)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.fetch_since = start + treadmill.duration_s + 60;
+        store::update_sync_state(
+            &self.state.pool,
+            FetchType::SportsDetails.id(),
+            self.fetch_since,
+            ACK_KEEP_DATA,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.fetch_results.push(json!({
+            "type": FetchType::SportsDetails.id(),
+            "status": "ok",
+            "treadmill": true,
+            "records": 1,
+        }));
+        Ok(())
+    }
+
     /// Parse one 0x06 details payload: this is the workout importer. The
     /// payload's TIMESTAMP TLV gives the workout start, the track points give
     /// duration/distance/HR, and the GPS route attaches to the run. The
@@ -1720,11 +1815,7 @@ impl Session {
     /// the next one.
     async fn store_workout_details(&mut self, payload: &[u8]) -> Result<(), String> {
         let Some(parsed) = crate::routes::runs::parse_zeppos_raw_details_bin(payload) else {
-            tracing::info!(
-                "BLE session: no usable GPS points in details payload ({} bytes) — skipping",
-                payload.len()
-            );
-            return Ok(());
+            return self.store_treadmill_workout(payload).await;
         };
         // The details TIMESTAMP TLV is the moment the watch WROTE the details
         // record — the workout's end, not its start. GPS-track offsets run
@@ -1797,6 +1888,7 @@ impl Session {
                 last_t,
                 parsed.avg_hr,
             ),
+            treadmill: false,
         };
         let inserted = store::upsert_ble_run(&self.state.pool, &workout)
             .await

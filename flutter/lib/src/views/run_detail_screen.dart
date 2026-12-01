@@ -140,7 +140,22 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
             ),
           );
     return points.isEmpty
-        ? const Center(child: Text('No route data'))
+        ? Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (run.treadmill)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Chip(
+                      avatar: const Icon(Icons.directions_walk, size: 18),
+                      label: const Text('Treadmill'),
+                    ),
+                  ),
+                const Text('No route data'),
+              ],
+            ),
+          )
         : FlutterMap(
             options: MapOptions(
               initialCameraFit: bounds != null
