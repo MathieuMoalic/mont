@@ -207,9 +207,15 @@ class _RunsScreenState extends State<RunsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 0,
         title: const Text('Runs'),
         actions: [
           TextButton.icon(
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
             icon: const Icon(Icons.sort, size: 18),
             label: Text(_getSortLabel(), style: const TextStyle(fontSize: 12)),
             onPressed: _runs.isEmpty ? null : _showSortMenu,
@@ -238,9 +244,7 @@ class _RunsScreenState extends State<RunsScreen> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _runs.isEmpty
-          ? const Center(
-              child: Text('No runs yet. Tap ↻ to sync from Gadgetbridge.'),
-            )
+          ? const Center(child: Text('No runs yet. Tap ↻ to sync from watch.'))
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView.builder(

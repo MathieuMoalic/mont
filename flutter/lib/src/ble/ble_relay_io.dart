@@ -119,6 +119,7 @@ Future<String> startManualSync() async {
       source: 'manual',
     );
     await _writeLastResult(outcome);
+    lastSyncCompleted.value = DateTime.now();
     final errors = (outcome['fetch_errors'] as num?)?.toInt() ?? 0;
     final base =
         '${outcome['status']} (${outcome['reason']}, phase: ${outcome['phase']}, '

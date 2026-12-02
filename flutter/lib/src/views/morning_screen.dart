@@ -4,7 +4,6 @@ import 'package:fl_chart/fl_chart.dart';
 import '../api.dart' as api;
 import '../change_signals.dart';
 import '../day_math.dart';
-import '../platform/ble_relay.dart' as ble;
 import 'sync_button.dart';
 import 'weight_input_dialog.dart';
 
@@ -83,21 +82,6 @@ class _MorningScreenState extends State<MorningScreen> {
   @override
   void initState() {
     super.initState();
-    ble.lastSyncCompleted.addListener(_onBackgroundSync);
-    _load();
-  }
-
-  @override
-  void dispose() {
-    ble.lastSyncCompleted.removeListener(_onBackgroundSync);
-    super.dispose();
-  }
-
-  /// The app-open sync finished in the background — quietly refresh whatever
-  /// day is shown (its first fetch raced the sync and may predate the new
-  /// data). No spinner: the user didn't ask for anything.
-  void _onBackgroundSync() {
-    if (!mounted) return;
     _load();
   }
 
@@ -185,7 +169,7 @@ class _MorningScreenState extends State<MorningScreen> {
             icon: const Icon(Icons.chevron_right),
             onPressed: _isToday ? null : () => _shiftDay(1),
           ),
-          const SyncRefreshButton(),
+          SyncRefreshButton(onSynced: _load),
         ],
       ),
       body: RefreshIndicator(
