@@ -459,3 +459,54 @@ async fn treadmill_import_stores_flagged_run_without_route() {
         .unwrap();
     assert!(!inserted, "duplicate treadmill session must be skipped");
 }
+
+#[tokio::test]
+async fn dedupe_ignores_same_distance_duration_on_a_different_date() {
+    let app = common::TestApp::spawn().await;
+
+    // Regression: a Feb 22 run (11.44 km / 3631 s) shadowed the Nov 29 run
+    // of the same distance+duration because dedupe ignored dates.
+    let existing = mont::ble::store::BleWorkout {
+        source_file: "gadgetbridge-track-2026-02-22T09_01_35+01_00.gpx".to_string(),
+        started_at: "2026-02-22T08:01:35Z".to_string(),
+        duration_s: 3631,
+        distance_m: 11440.0,
+        avg_hr: None,
+        max_hr: None,
+        avg_cadence: None,
+        avg_stride_m: None,
+        calories: None,
+        treadmill: false,
+    };
+    sqlx::query(
+        "INSERT INTO runs (started_at, duration_s, distance_m, source_file) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(&existing.started_at)
+    .bind(existing.duration_s)
+    .bind(existing.distance_m)
+    .bind(&existing.source_file)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let incoming = mont::ble::store::BleWorkout {
+        source_file: "ble-2026-11-29T14:53:16Z".to_string(),
+        started_at: "2026-11-29T14:53:16Z".to_string(),
+        duration_s: 3638,
+        distance_m: 11390.0,
+        avg_hr: None,
+        max_hr: None,
+        avg_cadence: None,
+        avg_stride_m: None,
+        calories: None,
+        treadmill: false,
+    };
+    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &incoming)
+        .await
+        .unwrap();
+    assert!(
+        inserted,
+        "a same distance+duration run on a different date must insert"
+    );
+}

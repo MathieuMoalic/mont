@@ -208,11 +208,13 @@ pub struct BleWorkout {
 
 /// Insert or update a BLE-imported run (dedupe key: `source_file`).
 ///
-/// Before inserting, checks for an existing run with the same distance and
-/// duration (±1%) — the same physical workout previously imported through
-/// another source (e.g. the retired Gadgetbridge zip import, whose
-/// `source_file` differs so the unique index cannot catch it). Returns
-/// `false` when such a run exists and nothing was inserted.
+/// Before inserting, checks for an existing run of the same calendar day
+/// with the same distance and duration (±1%) — the same physical workout
+/// previously imported through another source (e.g. the retired Gadgetbridge
+/// zip import, whose `source_file` differs so the unique index cannot catch
+/// it). A same distance+duration pair on a different date is a different
+/// run, not a duplicate. Returns `false` when a duplicate exists and nothing
+/// was inserted.
 ///
 /// # Errors
 /// Propagates sqlx errors.
@@ -224,9 +226,11 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
         sqlx::query_scalar(
             "SELECT id FROM runs \
              WHERE treadmill = 1 \
+               AND substr(started_at, 1, 10) = substr(?, 1, 10) \
                AND duration_s BETWEEN ? - 30 AND ? + 30 \
              LIMIT 1",
         )
+        .bind(&workout.started_at)
         .bind(workout.duration_s)
         .bind(workout.duration_s)
         .fetch_optional(pool)
@@ -236,12 +240,14 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
             "SELECT id FROM runs \
              WHERE distance_m BETWEEN ? * 0.99 AND ? * 1.01 \
                AND duration_s BETWEEN ? - 30 AND ? + 30 \
+               AND substr(started_at, 1, 10) = substr(?, 1, 10) \
              LIMIT 1",
         )
         .bind(workout.distance_m)
         .bind(workout.distance_m)
         .bind(workout.duration_s)
         .bind(workout.duration_s)
+        .bind(&workout.started_at)
         .fetch_optional(pool)
         .await?
     };

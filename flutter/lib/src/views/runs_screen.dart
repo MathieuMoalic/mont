@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../api.dart' as api;
 import '../models.dart';
-import '../platform/ble_relay.dart' as ble;
 import 'run_heatmap_screen.dart';
 import 'run_detail_screen.dart';
 import 'run_stats_screen.dart';
+import 'sync_button.dart';
 
 enum RunSortField { date, distance, duration, pace, avgHr, elevation, calories }
 
@@ -63,55 +63,6 @@ class _RunsScreenState extends State<RunsScreen> {
     final m = secsPerKm ~/ 60;
     final s = (secsPerKm % 60).round();
     return "$m'${s.toString().padLeft(2, '0')}\"/km";
-  }
-
-  Future<void> _syncGadgetbridge() async {
-    try {
-      final outcome = await ble.startManualSync();
-      await _load();
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Sync: $outcome')));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Sync failed: $e')));
-    }
-  }
-
-  Future<void> _resetAndResync() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Reset all runs?'),
-        content: const Text(
-          'This will delete every run and reimport them from Gadgetbridge. Continue?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Reset & Reimport'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      await api.deleteAllRuns();
-      await _syncGadgetbridge();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Reset failed: $e')));
-    }
   }
 
   Set<int> get _prRunIds => _prs.map((p) => p.runId).toSet();
@@ -281,16 +232,7 @@ class _RunsScreenState extends State<RunsScreen> {
               MaterialPageRoute(builder: (_) => const RunStatsScreen()),
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.sync),
-            tooltip: 'Sync Gadgetbridge',
-            onPressed: _syncGadgetbridge,
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_sweep_outlined),
-            tooltip: 'Reset & Reimport',
-            onPressed: _resetAndResync,
-          ),
+          SyncRefreshButton(onSynced: _load),
         ],
       ),
       body: _loading

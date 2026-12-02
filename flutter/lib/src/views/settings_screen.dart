@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../api.dart' as api;
 import '../auth.dart';
 import 'login_page.dart';
+import 'sync_button.dart';
 import 'watch_maps_screen.dart';
 import 'watch_transfer_section.dart';
 
@@ -346,7 +347,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
+      appBar: AppBar(
+        title: const Text('Settings'),
+        actions: const [SyncRefreshButton()],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [

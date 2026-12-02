@@ -6,8 +6,8 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../api.dart' as api;
 import '../change_signals.dart';
+import 'sync_button.dart';
 import '../models.dart';
-import '../platform/ble_relay.dart' as ble;
 import 'body_pictures_widget.dart';
 import 'weight_input_dialog.dart';
 
@@ -86,7 +86,6 @@ class _HealthScreenState extends State<HealthScreen> {
   List<DailyHealth>? _days;
   List<WeightEntry>? _weights;
   String? _error;
-  bool _syncing = false;
   _Range _range = _Range.twoWeeks;
   Map<DateTime, List<HealthJournalEntry>> _journalEntries = {};
   Map<DateTime, List<CaffeineDose>> _caffeineDoses = {};
@@ -127,27 +126,6 @@ class _HealthScreenState extends State<HealthScreen> {
       }
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
-    }
-  }
-
-  Future<void> _sync() async {
-    setState(() => _syncing = true);
-    try {
-      final outcome = await ble.startManualSync();
-      await _load();
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Sync: $outcome')));
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Sync failed: $e')));
-      }
-    } finally {
-      if (mounted) setState(() => _syncing = false);
     }
   }
 
@@ -763,23 +741,7 @@ class _HealthScreenState extends State<HealthScreen> {
         SliverAppBar(
           title: const Text('Health'),
           floating: true,
-          actions: [
-            if (_syncing)
-              const Padding(
-                padding: EdgeInsets.all(14),
-                child: SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              )
-            else
-              IconButton(
-                icon: const Icon(Icons.sync),
-                tooltip: 'Sync from Gadgetbridge',
-                onPressed: _sync,
-              ),
-          ],
+          actions: [SyncRefreshButton(onSynced: _load)],
         ),
         SliverToBoxAdapter(child: _buildRangeChips()),
         SliverToBoxAdapter(child: _buildWeightChart(weights)),

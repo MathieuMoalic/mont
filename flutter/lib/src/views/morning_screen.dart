@@ -5,6 +5,7 @@ import '../api.dart' as api;
 import '../change_signals.dart';
 import '../day_math.dart';
 import '../platform/ble_relay.dart' as ble;
+import 'sync_button.dart';
 import 'weight_input_dialog.dart';
 
 /// Morning glance: last night's sleep, HRV, the day's heart rate and steps —
@@ -26,7 +27,6 @@ class _MorningScreenState extends State<MorningScreen> {
   Map<String, dynamic>? _data;
   double? _latestWeightKg;
   String? _latestWeightAt;
-  bool _syncing = false;
   String? _error;
 
   /// Auto step-backs while hunting for the most recent night with a sleep
@@ -97,7 +97,7 @@ class _MorningScreenState extends State<MorningScreen> {
   /// day is shown (its first fetch raced the sync and may predate the new
   /// data). No spinner: the user didn't ask for anything.
   void _onBackgroundSync() {
-    if (!mounted || _syncing) return;
+    if (!mounted) return;
     _load();
   }
 
@@ -185,79 +185,60 @@ class _MorningScreenState extends State<MorningScreen> {
             icon: const Icon(Icons.chevron_right),
             onPressed: _isToday ? null : () => _shiftDay(1),
           ),
-          // Same as the old "Sync now": runs a watch sync, then reloads.
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _syncNow),
+          const SyncRefreshButton(),
         ],
       ),
-      body: _syncing
-          ? const Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 12),
-                  Text('Syncing watch…'),
-                ],
-              ),
-            )
-          : RefreshIndicator(
-              onRefresh: _syncNow,
-              child: ListView(
-                padding: const EdgeInsets.all(12),
-                children: [
-                  Center(
-                    child: Text(
-                      _fullDate,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  if (_error != null)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(
-                        'Error: $_error',
-                        style: const TextStyle(color: Colors.redAccent),
-                      ),
-                    ),
-                  if (data == null)
-                    const Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Center(child: CircularProgressIndicator()),
-                    )
-                  else ...[
-                    if (_needsWeighIn) ...[
-                      _section('Weigh-in'),
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.icon(
-                          onPressed: _addWeight,
-                          icon: const Icon(Icons.monitor_weight_outlined),
-                          label: const Text('Add weight'),
-                        ),
-                      ),
-                    ],
-                    _section('Sleep'),
-                    _sleepCard(data['sleep'] as Map<String, dynamic>?),
-                    _section('Steps'),
-                    _stepsCard(data),
-                    _section('HRV'),
-                    _hrvCard(data),
-                    _section('Heart rate'),
-                    _hrCard(data['hr'] as Map<String, dynamic>?),
-                  ],
-                ],
+      body: RefreshIndicator(
+        onRefresh: () async {
+          await _load();
+        },
+        child: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            Center(
+              child: Text(
+                _fullDate,
+                style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'Error: $_error',
+                  style: const TextStyle(color: Colors.redAccent),
+                ),
+              ),
+            if (data == null)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else ...[
+              if (_needsWeighIn) ...[
+                _section('Weigh-in'),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _addWeight,
+                    icon: const Icon(Icons.monitor_weight_outlined),
+                    label: const Text('Add weight'),
+                  ),
+                ),
+              ],
+              _section('Sleep'),
+              _sleepCard(data['sleep'] as Map<String, dynamic>?),
+              _section('Steps'),
+              _stepsCard(data),
+              _section('HRV'),
+              _hrvCard(data),
+              _section('Heart rate'),
+              _hrCard(data['hr'] as Map<String, dynamic>?),
+            ],
+          ],
+        ),
+      ),
     );
-  }
-
-  Future<void> _syncNow() async {
-    setState(() => _syncing = true);
-    try {
-      await ble.startManualSync();
-    } catch (_) {}
-    await _load();
-    if (mounted) setState(() => _syncing = false);
   }
 
   String _hm(int? ts) {

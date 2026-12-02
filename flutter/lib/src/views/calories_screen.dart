@@ -4,6 +4,7 @@ import '../api.dart' as api;
 import '../day_math.dart';
 import '../models.dart';
 import 'barcode_scan_screen.dart';
+import 'sync_button.dart';
 import 'food_management_screen.dart';
 import 'meal_management_screen.dart';
 
@@ -1938,6 +1939,7 @@ class _CaloriesScreenState extends State<CaloriesScreen> {
       appBar: AppBar(
         title: const Text('Calories'),
         actions: [
+          SyncRefreshButton(onSynced: _loadMonth),
           IconButton(
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const MealManagementScreen()),
