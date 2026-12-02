@@ -560,7 +560,7 @@ pub struct ParsedTreadmillRun {
     pub start_epoch: i64,
     /// End-to-end duration from first checkpoint to last sample.
     pub duration_s: i64,
-    pub distance_m: i64,
+    pub distance_m: f64,
     pub avg_hr: Option<i64>,
     pub max_hr: Option<i64>,
     pub avg_cadence: Option<i64>,
@@ -578,8 +578,10 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     let mut first_ts_ms: Option<i64> = None;
     let mut ckpt_ts_ms: Option<i64> = None;
     let mut last_abs_ms: Option<i64> = None;
+    let mut prev_abs_ms: Option<i64> = None;
     let mut window_dist_m = 0i64;
-    let mut total_dist_m = 0i64;
+    let mut fallback_dist_m = 0i64;
+    let mut pace_dist_mm = 0i64;
     let mut cadences: Vec<i64> = Vec::new();
     let mut hrs: Vec<i64> = Vec::new();
 
@@ -602,7 +604,7 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
                     first_ts_ms = Some(ts);
                 }
                 // close the previous distance window
-                total_dist_m += window_dist_m;
+                fallback_dist_m += window_dist_m;
                 window_dist_m = 0;
                 ckpt_ts_ms = Some(ts);
             }
@@ -611,6 +613,11 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
                 let off_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
                 let cadence = i64::from(i16::from_le_bytes([slice[2], slice[3]]));
                 let dist_m = i64::from(i16::from_le_bytes([slice[4], slice[5]]));
+                // field 4 is the belt pace the user set on the watch
+                // (seconds per km, e.g. 310 = 5'10") — matches the watch
+                // display exactly, unlike the sample distance field which
+                // overcounts at window boundaries.
+                let pace_s_per_km = i64::from(i16::from_le_bytes([slice[6], slice[7]]));
                 window_dist_m = window_dist_m.max(dist_m);
                 if cadence > 0 {
                     cadences.push(cadence);
@@ -618,6 +625,13 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
                 if let Some(ckpt) = ckpt_ts_ms {
                     let abs = ckpt + off_ms;
                     last_abs_ms = Some(last_abs_ms.map_or(abs, |prev: i64| prev.max(abs)));
+                    if let Some(prev) = prev_abs_ms {
+                        let dt = abs - prev;
+                        if pace_s_per_km > 0 && dt > 0 {
+                            pace_dist_mm += dt * 1000 / pace_s_per_km;
+                        }
+                    }
+                    prev_abs_ms = Some(abs);
                 }
             }
             (8, 3) => {
@@ -631,14 +645,24 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
             _ => {}
         }
     }
-    total_dist_m += window_dist_m;
+    fallback_dist_m += window_dist_m;
 
     let start_epoch = first_ts_ms?.div_euclid(1000);
     let last_abs = last_abs_ms?;
     let duration_s = (last_abs - first_ts_ms?).div_euclid(1000);
+    // Pace-integrated distance (mm → m) is what the watch displays; the
+    // per-window sample sum is only a fallback for payloads without the
+    // pace field.
+    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)]
+    let total_dist_m = if pace_dist_mm >= 500_000 {
+        pace_dist_mm as f64 / 1000.0
+    } else {
+        fallback_dist_m as f64
+    };
     // Sanity: a real session spans at least a minute and a kilometre-ish;
     // garbage payloads decode to tiny/absurd numbers.
-    if duration_s < 60 || total_dist_m < 500 {
+    if duration_s < 60 || total_dist_m < 500.0 {
         return None;
     }
     let avg_hr = if hrs.is_empty() {

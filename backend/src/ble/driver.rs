@@ -1761,7 +1761,7 @@ impl Session {
             return Ok(());
         }
         #[allow(clippy::cast_precision_loss)]
-        let distance_m = treadmill.distance_m as f64;
+        let distance_m = treadmill.distance_m;
         tracing::info!(
             "BLE session: treadmill workout: start={} duration={}s distance={}m hr={:?}/{} cadence={:?}",
             store::utc_date(start),
