@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api.dart' as api;
 import '../models.dart';
+import '../platform/gpx_picker.dart' show pickGpxFile;
 import 'run_heatmap_screen.dart';
 import 'run_detail_screen.dart';
 import 'run_stats_screen.dart';
@@ -55,6 +56,30 @@ class _RunsScreenState extends State<RunsScreen> {
       return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
     }
     return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  /// Imports a GPX file — e.g. a workout exported from the Zepp app that the
+  /// watch no longer serves from its on-watch history.
+  Future<void> _importGpx() async {
+    final picked = await pickGpxFile();
+    if (picked == null || !mounted) return;
+    try {
+      final run = await api.importGpx(picked.bytes, picked.name);
+      await _load();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Imported ${(run.distanceM / 1000).toStringAsFixed(2)} km run',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Import failed: $e')));
+    }
   }
 
   String _formatPace(RunSummary run) {
@@ -278,6 +303,11 @@ class _RunsScreenState extends State<RunsScreen> {
                 },
               ),
             ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _importGpx,
+        icon: const Icon(Icons.upload_file),
+        label: const Text('Import GPX'),
+      ),
     );
   }
 }
