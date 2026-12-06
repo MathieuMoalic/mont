@@ -66,6 +66,11 @@ Future<void> bootstrapAndRunApp() async {
 class MontApp extends StatelessWidget {
   const MontApp({super.key});
 
+  /// Widest the app ever renders. Wider viewports (web desktop, wide windows)
+  /// show the app as a centered phone-like column — the layout is built for
+  /// one vertical viewport and falls apart stretched full-width.
+  static const double _maxViewportWidth = 480;
+
   Widget _initialHome() =>
       Auth.token == null ? const LoginPage() : const HomeShell();
 
@@ -86,6 +91,23 @@ class MontApp extends StatelessWidget {
       supportedLocales: const [Locale('en', 'GB'), Locale('en', 'US')],
       home: _initialHome(),
       debugShowCheckedModeBanner: false,
+      builder: (context, child) {
+        // Lock the vertical layout: constrain every route (dialogs and
+        // snackbars included) and the MediaQuery width seen by the app.
+        final mq = MediaQuery.of(context);
+        if (mq.size.width <= _maxViewportWidth || child == null) {
+          return child ?? const SizedBox.shrink();
+        }
+        return ColoredBox(
+          color: theme.scaffoldBackgroundColor,
+          child: MediaQuery(
+            data: mq.copyWith(size: Size(_maxViewportWidth, mq.size.height)),
+            child: Align(
+              child: SizedBox(width: _maxViewportWidth, child: child),
+            ),
+          ),
+        );
+      },
     );
   }
 }
