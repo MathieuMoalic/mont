@@ -329,15 +329,14 @@ pub async fn morning(
         .map_or(0, |d| d.timestamp());
 
     // ── sleep: the watch's own session for this wake-up date (naps share the
-    // same midnight; keep the session with the most asleep minutes). The
-    // watch finalizes the latest night lazily, so a session-less date falls
-    // back to the most recent night of the previous two days — "today" then
-    // still shows last known night instead of an empty card.
+    // same midnight; keep the session with the most asleep minutes). No
+    // fallback to older nights — before the day's first import the card is
+    // simply empty instead of showing previous-day sleep.
     let sessions: Vec<NightSession> = sqlx::query_as(
         "SELECT ts, midnight_ts, sleep_start_min, sleep_end_min, \
                 deep_min, light_min, rem_min, wake_min \
          FROM sleep_sessions \
-         WHERE midnight_ts >= ? - 172800 AND midnight_ts < ? + 86400 \
+         WHERE midnight_ts >= ? AND midnight_ts < ? + 86400 \
          ORDER BY midnight_ts DESC, ts DESC",
     )
     .bind(local_day_start)

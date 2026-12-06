@@ -28,14 +28,6 @@ class _MorningScreenState extends State<MorningScreen> {
   String? _latestWeightAt;
   String? _error;
 
-  /// Auto step-backs while hunting for the most recent night with a sleep
-  /// session (the watch finalizes the current night's session later in the
-  /// day). One look at yesterday; if that is empty too (fresh install, no
-  /// syncs yet) we return to today. Stops as soon as the user navigates
-  /// manually.
-  bool _hunted = false;
-  bool _navigated = false;
-
   static const _weekdays = [
     'Monday',
     'Tuesday',
@@ -96,26 +88,14 @@ class _MorningScreenState extends State<MorningScreen> {
         _latestWeightAt = latest?['measured_at'] as String?;
         _error = null;
       });
-      final sleep = data['sleep'] as Map<String, dynamic>?;
-      final hasSleep = (sleep?['total_min'] as num? ?? 0) > 0;
-      if (!hasSleep && !_navigated) {
-        if (!_hunted) {
-          _hunted = true;
-          _shiftDay(-1, manual: false);
-        } else if (!_isToday) {
-          // yesterday is empty too — nothing older is worth showing
-          _shiftDay(1, manual: false);
-        }
-      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = '$e');
     }
   }
 
-  void _shiftDay(int days, {bool manual = true}) {
-    if (manual) _navigated = true;
-    if (manual && days > 0 && _isToday) return; // never into the future
+  void _shiftDay(int days) {
+    if (days > 0 && _isToday) return; // never into the future
     setState(() {
       _date = dayOffset(_date, days);
       _data = null;
@@ -268,10 +248,10 @@ class _MorningScreenState extends State<MorningScreen> {
   // ── sleep ─────────────────────────────────────────────────────────────────
 
   Widget _sleepCard(Map<String, dynamic>? sleep) {
-    if (sleep == null || sleep['total_min'] == null) {
+    final total = (sleep?['total_min'] as num? ?? 0).toInt();
+    if (sleep == null || total <= 0) {
       return const Card(child: ListTile(title: Text('No sleep data')));
     }
-    final total = (sleep['total_min'] as num).toInt();
     final deep = (sleep['deep_min'] as num? ?? 0).toInt();
     final rem = (sleep['rem_min'] as num? ?? 0).toInt();
     final light = (sleep['light_min'] as num? ?? 0).toInt();
