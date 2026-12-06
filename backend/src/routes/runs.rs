@@ -531,17 +531,67 @@ pub async fn delete_all_runs(State(state): State<AppState>) -> AppResult<StatusC
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// TLV 4 pause-state marker codes (decoded from real Cheetah Pro payloads and
+/// cross-checked against the watch's own displayed times: a run with 25 pauses
+/// showed 25× code 4 + 24× code 5 and the watch reported span−pause as its
+/// duration).
+const TLV4_START: u8 = 1;
+const TLV4_PAUSE: u8 = 4;
+const TLV4_RESUME: u8 = 5;
+const TLV4_END: u8 = 6;
+
+/// Active (paused-excluded) milliseconds from TLV 4 state markers.
+///
+/// `markers` = (absolute ms, code); `first_ts_ms` = workout start; `wall_end_ms`
+/// = workout wall end (last checkpoint / last sample). The watch records
+/// samples only while the timer runs, so the wall span inflates duration by
+/// every pause; the markers say exactly when it stopped. Falls back to the
+/// wall span when the payload carries no pause/resume markers.
+fn active_duration_ms(markers: &[(i64, u8)], first_ts_ms: i64, wall_end_ms: i64) -> i64 {
+    let has_pauses = markers
+        .iter()
+        .any(|(_, c)| *c == TLV4_PAUSE || *c == TLV4_RESUME);
+    if !has_pauses {
+        return (wall_end_ms - first_ts_ms).max(0);
+    }
+    let mut total: i64 = 0;
+    let mut seg_start: Option<i64> = None;
+    for &(at, code) in markers {
+        match code {
+            // Start and resume both open an active segment.
+            TLV4_START | TLV4_RESUME => seg_start = Some(at),
+            // A pause closes the open segment; an end marker closes it too —
+            // both freeze the accumulated time until a resume arrives.
+            TLV4_PAUSE | TLV4_END => {
+                if let Some(s) = seg_start.take() {
+                    total += (at - s).max(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Still moving after the last marker (or markers ended without END):
+    // count up to the wall end. A trailing pause (closed by PAUSE, never
+    // resumed) is excluded — the timer stopped there.
+    if let Some(s) = seg_start {
+        total += (wall_end_ms - s).max(0);
+    }
+    total
+}
+
 #[derive(Serialize)]
-pub(crate) struct ParsedRawDetailsRun {
+pub struct ParsedRawDetailsRun {
     /// Workout start from the TIMESTAMP TLV ("local-as-UTC" seconds).
-    pub(crate) start_epoch: Option<i64>,
-    pub(crate) distance_m: f64,
-    pub(crate) elevation_gain_m: Option<f64>,
-    pub(crate) avg_hr: Option<i64>,
-    pub(crate) max_hr: Option<i64>,
-    pub(crate) avg_cadence: Option<i64>,
-    pub(crate) avg_stride_m: Option<f64>,
-    pub(crate) route: Vec<RoutePoint>,
+    pub start_epoch: Option<i64>,
+    /// Active (paused-excluded) seconds — the watch timer's own duration.
+    pub duration_s: i64,
+    pub distance_m: f64,
+    pub elevation_gain_m: Option<f64>,
+    pub avg_hr: Option<i64>,
+    pub max_hr: Option<i64>,
+    pub avg_cadence: Option<i64>,
+    pub avg_stride_m: Option<f64>,
+    pub route: Vec<RoutePoint>,
 }
 
 /// A treadmill (GPS-less) workout decoded from the same raw-details payload.
@@ -558,8 +608,11 @@ pub(crate) struct ParsedRawDetailsRun {
 pub struct ParsedTreadmillRun {
     /// First checkpoint timestamp ("local-as-UTC" seconds).
     pub start_epoch: i64,
-    /// End-to-end duration from first checkpoint to last sample.
+    /// Active (paused-excluded) seconds — the watch timer's own duration.
     pub duration_s: i64,
+    /// Wall-clock span start→end including pauses (the details record covers
+    /// this; the fetch pointer must advance past it).
+    pub wall_span_s: i64,
     pub distance_m: f64,
     pub avg_hr: Option<i64>,
     pub max_hr: Option<i64>,
@@ -584,6 +637,8 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     let mut pace_dist_mm = 0i64;
     let mut cadences: Vec<i64> = Vec::new();
     let mut hrs: Vec<i64> = Vec::new();
+    // TLV 4 pause-state markers (absolute ms, code).
+    let mut markers: Vec<(i64, u8)> = Vec::new();
 
     while idx + 2 <= data.len() {
         let type_code = data[idx];
@@ -609,6 +664,12 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
                 ckpt_ts_ms = Some(ts);
             }
             (2, 20) | (3, 8) => return None, // GPS present — not a treadmill payload
+            (4, 4) => {
+                let off_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
+                if let Some(ckpt) = ckpt_ts_ms {
+                    markers.push((ckpt + off_ms, slice[2]));
+                }
+            }
             (5, 8) => {
                 let off_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
                 let cadence = i64::from(i16::from_le_bytes([slice[2], slice[3]]));
@@ -648,8 +709,13 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     fallback_dist_m += window_dist_m;
 
     let start_epoch = first_ts_ms?.div_euclid(1000);
-    let last_abs = last_abs_ms?;
-    let duration_s = (last_abs - first_ts_ms?).div_euclid(1000);
+    let first_ts = first_ts_ms?;
+    let last_abs = last_abs_ms.unwrap_or(first_ts);
+    let wall_end = last_abs.max(ckpt_ts_ms.unwrap_or(first_ts));
+    let wall_span_s = (wall_end - first_ts).div_euclid(1000);
+    // Active time from the pause markers; the helper falls back to the wall
+    // span for payloads without them.
+    let duration_s = active_duration_ms(&markers, first_ts, wall_end).div_euclid(1000);
     // Pace-integrated distance (mm → m) is what the watch displays; the
     // per-window sample sum is only a fallback for payloads without the
     // pace field.
@@ -680,6 +746,7 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     Some(ParsedTreadmillRun {
         start_epoch,
         duration_s,
+        wall_span_s,
         distance_m: total_dist_m,
         avg_hr,
         max_hr,
@@ -718,7 +785,8 @@ pub(crate) fn estimate_calories(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> {
+#[must_use]
+pub fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> {
     #[derive(Clone)]
     struct RawPoint {
         at_ms: i64,
@@ -768,6 +836,9 @@ pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetai
 
     let mut cadence_values: Vec<i64> = Vec::new();
     let mut stride_cm_values: Vec<f64> = Vec::new();
+    // TLV 4 pause-state markers (absolute ms, code) + furthest sample time.
+    let mut markers: Vec<(i64, u8)> = Vec::new();
+    let mut max_abs_ms = 0i64;
 
     while idx + 2 <= data.len() {
         let type_code = data[idx];
@@ -819,6 +890,7 @@ pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetai
             }
             (4, 4) => {
                 offset_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
+                markers.push((timestamp_ms + offset_ms, slice[2]));
             }
             (5, 8) => {
                 offset_ms = i64::from(i16::from_le_bytes([slice[0], slice[1]]));
@@ -849,6 +921,9 @@ pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetai
             }
             _ => {}
         }
+        // Checkpoints and samples are wall-clock anchored: the furthest
+        // anchor bounds the workout's wall end.
+        max_abs_ms = max_abs_ms.max(timestamp_ms + offset_ms);
     }
 
     if points.len() < 2 {
@@ -886,6 +961,8 @@ pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetai
     let max_hr = hr_values.into_iter().max();
 
     let t0 = points.first().map_or(0, |p| p.at_ms);
+    let wall_end_ms = max_abs_ms.max(t0);
+    let duration_s = active_duration_ms(&markers, t0, wall_end_ms) / 1000;
     let route = points
         .into_iter()
         .map(|p| RoutePoint {
@@ -913,6 +990,7 @@ pub(crate) fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetai
 
     Some(ParsedRawDetailsRun {
         start_epoch: (timestamp_ms > 0).then(|| timestamp_ms.div_euclid(1000)),
+        duration_s,
         avg_cadence,
         avg_stride_m,
         distance_m,

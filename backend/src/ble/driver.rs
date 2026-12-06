@@ -1733,7 +1733,9 @@ impl Session {
             return Ok(());
         };
         let start = treadmill.start_epoch;
-        let end = start + treadmill.duration_s;
+        // The details record covers the wall span (pauses included); the
+        // stored duration is the active time. The pointer must clear the wall.
+        let end = start + treadmill.wall_span_s;
         // the watch's filter is day-granular: a workout ending today is
         // re-sent on every request that touches today — jump past it
         if end <= self.workout_round_base {
@@ -1790,7 +1792,7 @@ impl Session {
         store::upsert_ble_run(&self.state.pool, &workout)
             .await
             .map_err(|e| e.to_string())?;
-        self.fetch_since = start + treadmill.duration_s + 60;
+        self.fetch_since = start + treadmill.wall_span_s + 60;
         store::update_sync_state(
             &self.state.pool,
             FetchType::SportsDetails.id(),
@@ -1828,9 +1830,11 @@ impl Session {
         let end = tlv_ts;
         let source_file = format!("ble-{}", store::rfc3339_utc(start));
         tracing::info!(
-            "BLE session: workout details: start={} points={} duration={last_t}s distance={:.0}m hr={:?}/{}",
+            "BLE session: workout details: start={} points={} active={}s wall={}s distance={:.0}m hr={:?}/{}",
             store::utc_date(start),
             parsed.route.len(),
+            parsed.duration_s,
+            last_t,
             parsed.distance_m,
             parsed.avg_hr,
             parsed.max_hr.unwrap_or(0)
@@ -1877,7 +1881,9 @@ impl Session {
         let workout = store::BleWorkout {
             source_file: source_file.clone(),
             started_at: store::rfc3339_utc(start),
-            duration_s: last_t,
+            // Active (paused-excluded) time — the watch timer's own duration.
+            // `start`/`end` stay wall-clock based for the fetch pointer.
+            duration_s: parsed.duration_s.max(1),
             distance_m: parsed.distance_m,
             avg_hr: parsed.avg_hr.filter(|h| (1..255).contains(h)),
             max_hr: parsed.max_hr.filter(|h| (1..255).contains(h)),
@@ -1885,7 +1891,7 @@ impl Session {
             avg_stride_m: parsed.avg_stride_m,
             calories: crate::routes::runs::estimate_calories(
                 parsed.distance_m,
-                last_t,
+                parsed.duration_s,
                 parsed.avg_hr,
             ),
             treadmill: false,
@@ -1924,7 +1930,7 @@ impl Session {
         self.fetch_results.push(json!({
             "type": FetchType::SportsDetails.id(), "status": "ok",
             "start": source_file, "route_points": parsed.route.len(),
-            "duration_s": last_t, "distance_m": parsed.distance_m,
+            "duration_s": parsed.duration_s, "distance_m": parsed.distance_m,
         }));
         Ok(())
     }

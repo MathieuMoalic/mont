@@ -424,6 +424,89 @@ fn treadmill_details_payload_decodes() {
     assert_eq!(parsed.max_hr, Some(165), "max hr");
 }
 
+// ── TLV 4 pause markers ──────────────────────────────────────────────────────
+
+/// One details-payload TLV: `[type][len][body…]`.
+fn tlv(t: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![t, body.len() as u8];
+    v.extend_from_slice(body);
+    v
+}
+
+/// Checkpoint: 4 unknown bytes + timestamp ms LE.
+fn tlv1(ts_ms: i64) -> Vec<u8> {
+    let mut b = vec![0u8; 4];
+    b.extend_from_slice(&ts_ms.to_le_bytes());
+    tlv(1, &b)
+}
+
+/// Absolute GPS fix (huami units = degrees × 3 000 000).
+fn tlv2(lon_deg: f64, lat_deg: f64) -> Vec<u8> {
+    let mut b = vec![0u8; 20];
+    b[6..10].copy_from_slice(&((lon_deg * 3_000_000.0) as i32).to_le_bytes());
+    b[10..14].copy_from_slice(&((lat_deg * 3_000_000.0) as i32).to_le_bytes());
+    tlv(2, &b)
+}
+
+/// Delta sample: window-offset ms + lon/lat deltas (+ 2 unused bytes).
+fn tlv3(off_ms: i64, dlon: i16, dlat: i16) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(off_ms as i16).to_le_bytes());
+    b.extend_from_slice(&dlon.to_le_bytes());
+    b.extend_from_slice(&dlat.to_le_bytes());
+    b.extend_from_slice(&[0, 0]);
+    tlv(3, &b)
+}
+
+/// Pause-state marker: window-offset ms + code (1 start, 4 pause, 5 resume, 6 end).
+fn tlv4(off_ms: i64, code: u8) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(off_ms as i16).to_le_bytes());
+    b.push(code);
+    b.push(0);
+    tlv(4, &b)
+}
+
+#[test]
+fn gps_details_duration_excludes_pauses() {
+    let t0 = 1_000_000_000_000i64;
+    let mut p = Vec::new();
+    p.extend(tlv1(t0));
+    p.extend(tlv4(0, 1)); // start
+    p.extend(tlv2(18.0, 54.0));
+    for s in 1..=5i64 {
+        p.extend(tlv3(s * 1000, 30, 30));
+    }
+    p.extend(tlv4(5000, 4)); // pause at t0+5 s
+    p.extend(tlv4(30_000, 5)); // resume at t0+30 s (25 s paused)
+    for s in 31..=32i64 {
+        p.extend(tlv3(s * 1000, 30, 30));
+    }
+    p.extend(tlv1(t0 + 33_000)); // second checkpoint
+    p.extend(tlv3(1000, 30, 30));
+    p.extend(tlv3(2000, 30, 30));
+    p.extend(tlv4(2500, 6)); // end marker at t0+35.5 s
+
+    let parsed = mont::routes::runs::parse_zeppos_raw_details_bin(&p).expect("decode");
+    // Active = [0→5 s] + [30→35.5 s]; the 25 s pause is excluded. The route
+    // keeps its wall-clock offsets for map/pace-per-point uses.
+    assert_eq!(parsed.duration_s, 10, "active duration");
+    assert_eq!(parsed.route.last().unwrap().t, Some(35), "wall-clock route");
+}
+
+#[test]
+fn gps_details_without_markers_keeps_wall_span() {
+    let t0 = 1_000_000_000_000i64;
+    let mut p = Vec::new();
+    p.extend(tlv1(t0));
+    p.extend(tlv2(18.0, 54.0));
+    for s in 1..=10i64 {
+        p.extend(tlv3(s * 1000, 30, 30));
+    }
+    let parsed = mont::routes::runs::parse_zeppos_raw_details_bin(&p).expect("decode");
+    assert_eq!(parsed.duration_s, 10, "no markers → full wall span");
+}
+
 #[tokio::test]
 async fn treadmill_import_stores_flagged_run_without_route() {
     let app = common::TestApp::spawn().await;
