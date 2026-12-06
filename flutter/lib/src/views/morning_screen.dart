@@ -179,8 +179,10 @@ class _MorningScreenState extends State<MorningScreen> {
                 child: Center(child: CircularProgressIndicator()),
               )
             else ...[
+              // Compact single-viewport layout: no Weigh-in title (the button
+              // is self-explanatory), sleep window on the headline line, HRV
+              // night average inline in its section title, short charts.
               if (_needsWeighIn) ...[
-                _section('Weigh-in'),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
@@ -189,12 +191,12 @@ class _MorningScreenState extends State<MorningScreen> {
                     label: const Text('Add weight'),
                   ),
                 ),
+                const SizedBox(height: 4),
               ],
               _section('Sleep'),
               _sleepCard(data['sleep'] as Map<String, dynamic>?),
-              _section('Steps'),
-              _stepsCard(data),
-              _section('HRV'),
+              _stepsSection(data),
+              _hrvSection(data),
               _hrvCard(data),
               _section('Heart rate'),
               _hrCard(data['hr'] as Map<String, dynamic>?),
@@ -220,7 +222,7 @@ class _MorningScreenState extends State<MorningScreen> {
   }
 
   Widget _section(String title) => Padding(
-    padding: const EdgeInsets.only(top: 16, bottom: 4),
+    padding: const EdgeInsets.only(top: 8, bottom: 2),
     child: Text(
       title,
       style: Theme.of(
@@ -229,8 +231,22 @@ class _MorningScreenState extends State<MorningScreen> {
     ),
   );
 
+  /// HRV section title with the night average inline (the card itself only
+  /// carries the curve — keeps the tab within one viewport).
+  Widget _hrvSection(Map<String, dynamic> data) {
+    final nightAvg =
+        (data['hrv'] as Map<String, dynamic>?)?['night_avg'] as num?;
+    return _section(nightAvg == null ? 'HRV' : 'HRV · ${nightAvg.round()} ms');
+  }
+
+  /// Steps as an inline section title — the number needs no card of its own.
+  Widget _stepsSection(Map<String, dynamic> data) {
+    final steps = data['steps'] as num?;
+    return _section(steps == null ? 'Steps' : 'Steps · ${steps.round()}');
+  }
+
   Widget _card({required Widget child}) => Card(
-    child: Padding(padding: const EdgeInsets.all(12), child: child),
+    child: Padding(padding: const EdgeInsets.all(10), child: child),
   );
 
   Widget _stat(String value, String label, {Color? color}) => Column(
@@ -238,7 +254,7 @@ class _MorningScreenState extends State<MorningScreen> {
     children: [
       Text(
         value,
-        style: Theme.of(context).textTheme.titleLarge?.copyWith(color: color),
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(color: color),
       ),
       const SizedBox(height: 2),
       Text(label, style: Theme.of(context).textTheme.bodySmall),
@@ -263,14 +279,22 @@ class _MorningScreenState extends State<MorningScreen> {
     return _card(
       child: Column(
         children: [
-          Text(_dur(total), style: Theme.of(context).textTheme.headlineMedium),
-          Text(
-            '${_hm(sleep['window_start'] as int?)} – ${_hm(sleep['window_end'] as int?)}',
-            style: Theme.of(context).textTheme.bodySmall,
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Text(_dur(total), style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(width: 8),
+              Text(
+                '${_hm(sleep['window_start'] as int?)} – ${_hm(sleep['window_end'] as int?)}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 4),
           SizedBox(
-            height: 10,
+            height: 6,
             child: timeline.isEmpty
                 ? null
                 : Row(
@@ -285,7 +309,7 @@ class _MorningScreenState extends State<MorningScreen> {
                         .toList(),
                   ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 4),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
@@ -303,9 +327,9 @@ class _MorningScreenState extends State<MorningScreen> {
   Widget _stageCol(Color color, String value, String label) => Column(
     mainAxisSize: MainAxisSize.min,
     children: [
-      Container(height: 4, width: 60, color: color),
-      const SizedBox(height: 8),
-      Text(value, style: Theme.of(context).textTheme.titleMedium),
+      Container(height: 3, width: 60, color: color),
+      const SizedBox(height: 4),
+      Text(value, style: Theme.of(context).textTheme.bodyMedium),
       Text(label, style: Theme.of(context).textTheme.bodySmall),
     ],
   );
@@ -435,7 +459,6 @@ class _MorningScreenState extends State<MorningScreen> {
     final points = (hrv['points'] as List? ?? [])
         .map((e) => List.from(e as List))
         .toList();
-    final nightAvg = hrv['night_avg'] as num?;
     final spots = points
         .map(
           (p) => FlSpot(
@@ -498,7 +521,7 @@ class _MorningScreenState extends State<MorningScreen> {
         children: [
           if (plotted.isNotEmpty)
             SizedBox(
-              height: 150,
+              height: 88,
               child: LineChart(
                 LineChartData(
                   minX: xMin,
@@ -539,13 +562,6 @@ class _MorningScreenState extends State<MorningScreen> {
               ),
             ),
           if (plotted.isEmpty) const Text('No HRV data'),
-          const SizedBox(height: 12),
-          Center(
-            child: _stat(
-              nightAvg == null ? '--' : '${nightAvg.round()} ms',
-              'Last night',
-            ),
-          ),
         ],
       ),
     );
@@ -601,7 +617,7 @@ class _MorningScreenState extends State<MorningScreen> {
         children: [
           if (spots.isNotEmpty)
             SizedBox(
-              height: 180,
+              height: 108,
               child: LineChart(
                 LineChartData(
                   minX: xMin,
@@ -656,7 +672,7 @@ class _MorningScreenState extends State<MorningScreen> {
               ),
             ),
           if (spots.isEmpty) const Text('No HR data'),
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
@@ -671,16 +687,4 @@ class _MorningScreenState extends State<MorningScreen> {
   }
 
   // ── day ───────────────────────────────────────────────────────────────────
-
-  Widget _stepsCard(Map<String, dynamic> data) {
-    final steps = data['steps'] as num?;
-    return _card(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: [
-          _stat(steps == null ? '--' : steps.round().toString(), 'Steps'),
-        ],
-      ),
-    );
-  }
 }
