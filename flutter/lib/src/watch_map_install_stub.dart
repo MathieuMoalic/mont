@@ -10,6 +10,8 @@ class WatchMapInstaller {
 
   static Future<void> installFromZip({
     required Uint8List zipBytes,
+    required Uint8List routeBytes,
+    required String routeName,
     required String ssid,
     required String password,
     required void Function(String line) log,

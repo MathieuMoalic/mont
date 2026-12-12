@@ -285,8 +285,17 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
     try {
       _log('Downloading built tiles…');
       _zipBytes = await api.downloadMapZip(jobId);
+      final gpx = _gpx;
+      if (gpx == null) {
+        throw Exception('GPX disappeared — pick it again');
+      }
       await WatchMapInstaller.installFromZip(
         zipBytes: _zipBytes!,
+        routeBytes: Uint8List.fromList(gpx.bytes),
+        routeName: gpx.name.replaceFirst(
+          RegExp(r'\.gpx$', caseSensitive: false),
+          '',
+        ),
         ssid: ssid,
         password: password,
         log: _log,
@@ -371,7 +380,7 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
                       ? 'Building tiles…'
                       : _uploading
                       ? 'Uploading tiles…'
-                      : 'Upload with map tiles',
+                      : 'Upload route + map tiles',
                 ),
               ),
               const SizedBox(height: 8),

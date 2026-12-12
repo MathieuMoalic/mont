@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
@@ -11,8 +12,9 @@ import 'platform/watch_wifi.dart';
 /// Installs a built map ZIP onto the watch:
 ///
 /// extract tiles → start the watch hotspot + FTP over BLE (held session) →
-/// join the watch's Wi-Fi from the phone → FTP-upload every tile to
-/// `/mnt/data/map/res/scl/` → stop hotspot + FTP and release the watch.
+/// send the GPX route over the same link → join the watch's Wi-Fi from the
+/// phone → FTP-upload every tile to `/mnt/data/map/res/scl/` → stop hotspot
+/// + FTP and release the watch.
 ///
 /// Throws with a user-presentable message on the first failing step; the
 /// caller surfaces it. [onLog] receives progress lines for the UI.
@@ -25,6 +27,8 @@ class WatchMapInstaller {
 
   static Future<void> installFromZip({
     required Uint8List zipBytes,
+    required Uint8List routeBytes,
+    required String routeName,
     required String ssid,
     required String password,
     required void Function(String line) log,
@@ -44,6 +48,23 @@ class WatchMapInstaller {
     String? netId;
     String? ftpId;
     try {
+      // The route rides the held BLE link — tiles alone leave the watch
+      // with a map but nothing to follow.
+      log('Sending the GPX route over BLE…');
+      final routeOutcome = await ble_relay.activeWatchTransfer!.runMore([
+        {'k': 'file_send', 'name': routeName, 'data': base64Encode(routeBytes)},
+      ]);
+      final routeResults = (routeOutcome['controls_results'] as List?)
+          ?.whereType<Map<String, dynamic>>()
+          .where((r) => r['action'] == 'file_send')
+          .toList();
+      for (final r in routeResults ?? const []) {
+        if (r['status'] != 'ok') {
+          throw Exception('route send failed: ${r['error'] ?? r['status']}');
+        }
+      }
+      log('Route sent ✓ — it will appear in the watch routes list');
+
       log('Joining the watch Wi-Fi — confirm the connection if asked…');
       netId = await WatchWifi.join(ssid: ssid, password: password);
       log('Connected to "$ssid"');

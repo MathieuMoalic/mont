@@ -228,6 +228,11 @@ Future<void> _triggeredMapInstall(
 
     await watch_map_install.WatchMapInstaller.installFromZip(
       zipBytes: zipBytes,
+      routeBytes: gpxBytes,
+      routeName: gpxName.replaceFirst(
+        RegExp(r'\.gpx$', caseSensitive: false),
+        '',
+      ),
       ssid: ssid,
       password: password,
       log: log,
@@ -292,7 +297,9 @@ Future<Map<String, dynamic>> runTransferSession({
 
 /// A live held transfer session (hotspot + FTP running on the watch).
 /// [release] runs the given stop actions on the same link and releases the
-/// watch. The handle dies if the session times out or the socket drops.
+/// watch; [runMore] runs extra control actions on it without releasing
+/// (e.g. the GPX route's file_send during a map install). The handle dies if
+/// the session times out or the socket drops.
 class ActiveWatchTransfer {
   final _RelaySession _session;
 
@@ -303,6 +310,11 @@ class ActiveWatchTransfer {
 
   Future<Map<String, dynamic>> release(List<Map<String, dynamic>> actions) {
     return _session.runMore(actions, release: true);
+  }
+
+  /// Runs more control actions on the held connection.
+  Future<Map<String, dynamic>> runMore(List<Map<String, dynamic>> actions) {
+    return _session.runMore(actions, release: false);
   }
 }
 
