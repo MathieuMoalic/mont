@@ -358,6 +358,11 @@ class _RelaySession {
   final Map<String, bool> _scanSeen = {}; // mac -> hasName
   Timer? _deadline;
   Timer? _flushTimer;
+
+  /// Battery bound: scanning is the most expensive thing this app does, and
+  /// the session deadline can be 20 minutes — don't scan that long for a
+  /// watch that isn't advertising.
+  Timer? _scanDeadline;
   Completer<Map<String, dynamic>>? _done;
   List<Map<String, dynamic>>? _controlsResults;
   Completer<Map<String, dynamic>>? _runMoreDone;
@@ -475,6 +480,12 @@ class _RelaySession {
             continuousUpdates: true,
           );
           _phase = 'scanning';
+          _scanDeadline?.cancel();
+          _scanDeadline = Timer(const Duration(seconds: 90), () {
+            if (!_finished && _device == null) {
+              _finish(ok: false, reason: 'watch_not_found');
+            }
+          });
           _ack(id, true);
         case 'scan_stop':
           await FlutterBluePlus.stopScan();
@@ -785,6 +796,7 @@ class _RelaySession {
   Future<void> _cleanup() async {
     _deadline?.cancel();
     _flushTimer?.cancel();
+    _scanDeadline?.cancel();
     for (final s in _subs) {
       await s.cancel();
     }
