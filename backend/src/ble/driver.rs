@@ -396,12 +396,11 @@ impl Session {
                 };
                 // The file-transfer characteristics live in their own GATT
                 // service (00001530-…), not under fee0 — pick them up by
-                // explicit UUID so V3 chunk acks on 0x23 reach us.
-                if self
-                    .control_actions
-                    .iter()
-                    .any(|a| matches!(a, ControlAction::FileSend { .. }))
-                    && has_subscribable_characteristic(&services, FT_V3_CHAR)
+                // explicit UUID so V3 chunk acks on 0x23 reach us. Route sends
+                // also arrive via run_controls on held sessions (map install),
+                // not just as initial actions, so every control session
+                // subscribes the ack channel up front.
+                if has_subscribable_characteristic(&services, FT_V3_CHAR)
                     && !targets.iter().any(|t| t.eq_ignore_ascii_case(FT_V3_CHAR))
                 {
                     targets.push(FT_V3_CHAR.to_string());
@@ -537,7 +536,8 @@ impl Session {
         self.file_transfer = None;
         self.control_deadline = None;
         self.control_results.push(json!({
-            "action": self.current_control_name(),
+            "kind": "file_send",
+            "action": format!("file_send({})", self.current_control_name()),
             "status": "error",
             "error": error,
         }));
@@ -1015,6 +1015,7 @@ impl Session {
         self.file_transfer = None;
         self.control_deadline = None;
         self.control_results.push(json!({
+            "kind": "file_send",
             "action": format!("file_send({name})"),
             "status": "ok",
             "state": "sent",
@@ -1122,6 +1123,7 @@ impl Session {
                 Ok(route) => route,
                 Err(e) => {
                     self.control_results.push(json!({
+                        "kind": "file_send",
                         "action": action.name(),
                         "status": "invalid",
                         "error": e.to_string(),
@@ -1133,6 +1135,7 @@ impl Session {
             let dat = crate::ble::gpx_route::encode_route_dat(&route, ts, name);
             if !self.service_encrypted.contains_key(&FILE_TRANSFER_ENDPOINT) {
                 self.control_results.push(json!({
+                    "kind": "file_send",
                     "action": action.name(),
                     "status": "unsupported",
                     "error": "endpoint 0x000d not advertised by the watch",

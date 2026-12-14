@@ -11,10 +11,10 @@ import 'platform/watch_wifi.dart';
 
 /// Installs a built map ZIP onto the watch:
 ///
-/// extract tiles → start the watch hotspot + FTP over BLE (held session) →
-/// send the GPX route over the same link → join the watch's Wi-Fi from the
-/// phone → FTP-upload every tile to `/mnt/data/map/res/scl/` → stop hotspot
-/// + FTP and release the watch.
+/// extract tiles → send the GPX route + start the watch hotspot + FTP over
+/// BLE (held session; the route goes first, while the FTP server is still
+/// off) → join the watch's Wi-Fi from the phone → FTP-upload every tile to
+/// `/mnt/data/map/res/scl/` → stop hotspot + FTP and release the watch.
 ///
 /// Throws with a user-presentable message on the first failing step; the
 /// caller surfaces it. [onLog] receives progress lines for the UI.
@@ -35,36 +35,25 @@ class WatchMapInstaller {
   }) async {
     final tempDir = await _extractTiles(zipBytes, log);
 
-    log('Starting watch hotspot & FTP (watch connect ~20 s)…');
+    // The route rides the same held BLE link as the tiles — tiles alone
+    // leave the watch with a map but nothing to follow. It goes FIRST
+    // (before hotspot_start): the file-transfer acks arrive on their own
+    // characteristic, and a failed send aborts the install before any
+    // tile moves — `_parseFtpOutcome` validates every action result.
+    log('Sending route + starting watch hotspot & FTP (watch connect ~20 s)…');
     final outcome = await ble_relay.startHeldWatchTransfer(
       actions: [
+        {'k': 'file_send', 'name': routeName, 'data': base64Encode(routeBytes)},
         {'k': 'hotspot_start', 'ssid': ssid, 'password': password},
         {'k': 'ftp_start', 'root_dir': '/mnt/data'},
       ],
     );
     final (host, port, user) = _parseFtpOutcome(outcome);
-    log('Watch FTP up at $host:$port (user $user)');
+    log('Route sent ✓ — watch FTP up at $host:$port (user $user)');
 
     String? netId;
     String? ftpId;
     try {
-      // The route rides the held BLE link — tiles alone leave the watch
-      // with a map but nothing to follow.
-      log('Sending the GPX route over BLE…');
-      final routeOutcome = await ble_relay.activeWatchTransfer!.runMore([
-        {'k': 'file_send', 'name': routeName, 'data': base64Encode(routeBytes)},
-      ]);
-      final routeResults = (routeOutcome['controls_results'] as List?)
-          ?.whereType<Map<String, dynamic>>()
-          .where((r) => r['action'] == 'file_send')
-          .toList();
-      for (final r in routeResults ?? const []) {
-        if (r['status'] != 'ok') {
-          throw Exception('route send failed: ${r['error'] ?? r['status']}');
-        }
-      }
-      log('Route sent ✓ — it will appear in the watch routes list');
-
       log('Joining the watch Wi-Fi — confirm the connection if asked…');
       netId = await WatchWifi.join(ssid: ssid, password: password);
       log('Connected to "$ssid"');
@@ -108,7 +97,7 @@ class WatchMapInstaller {
             final parentDir = name.contains('/')
                 ? '$mapsDir/${name.substring(0, name.lastIndexOf('/'))}'
                 : mapsDir;
-            await WatchWifi.ftpMkdirs(ftpId: ftpId!, path: parentDir);
+            await WatchWifi.ftpMkdirs(ftpId: ftpId, path: parentDir);
             await WatchWifi.ftpUpload(
               ftpId: ftpId,
               localPath: file.path,

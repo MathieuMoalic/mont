@@ -312,7 +312,8 @@ class ActiveWatchTransfer {
     return _session.runMore(actions, release: true);
   }
 
-  /// Runs more control actions on the held connection.
+  /// Runs more control actions on the held connection (e.g. extra toggles
+  /// while the hotspot is up).
   Future<Map<String, dynamic>> runMore(List<Map<String, dynamic>> actions) {
     return _session.runMore(actions, release: false);
   }
