@@ -651,6 +651,31 @@ class WorkoutSet {
   }
 }
 
+/// A set of the last earlier workout that had the exercise.
+class PreviousSet {
+  final int exerciseId;
+  final int reps;
+  final double weightKg;
+  final DateTime workoutDate;
+
+  PreviousSet({
+    required this.exerciseId,
+    required this.reps,
+    required this.weightKg,
+    required this.workoutDate,
+  });
+
+  factory PreviousSet.fromJson(Map<String, dynamic> j) {
+    final date = j['workout_date'] as String;
+    return PreviousSet(
+      exerciseId: j['exercise_id'] as int,
+      reps: j['reps'] as int,
+      weightKg: (j['weight_kg'] as num).toDouble(),
+      workoutDate: DateTime.parse(date.endsWith('Z') ? date : '${date}Z'),
+    );
+  }
+}
+
 class WorkoutDetail {
   final int id;
   final DateTime startedAt;

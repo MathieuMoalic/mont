@@ -387,6 +387,7 @@ Future<WorkoutSet> addSet({
   required int setNumber,
   required int reps,
   required double weightKg,
+  DateTime? loggedAt,
 }) async {
   final res = await _handleUnauthorized(
     () => http.post(
@@ -397,11 +398,24 @@ Future<WorkoutSet> addSet({
         'set_number': setNumber,
         'reps': reps,
         'weight_kg': weightKg,
+        if (loggedAt != null) 'logged_at': loggedAt.toUtc().toIso8601String(),
       }),
     ),
   );
   if (res.statusCode != 201) throw Exception('HTTP ${res.statusCode}');
   return WorkoutSet.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+}
+
+/// For every exercise, its sets in the last workout before this one.
+Future<List<PreviousSet>> getPreviousSets(int workoutId) async {
+  final res = await _handleUnauthorized(
+    () =>
+        http.get(_u('/workouts/$workoutId/previous-sets'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return (jsonDecode(res.body) as List)
+      .map((e) => PreviousSet.fromJson(e as Map<String, dynamic>))
+      .toList();
 }
 
 Future<void> deleteSet({required int workoutId, required int setId}) async {

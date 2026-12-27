@@ -51,6 +51,17 @@ pub struct AddSet {
     pub set_number: i64,
     pub reps: i64,
     pub weight_kg: f64,
+    /// RFC 3339; now when absent. Lets an undone deletion keep its time.
+    pub logged_at: Option<String>,
+}
+
+/// A set of the last earlier workout that had the exercise.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct PreviousSet {
+    pub exercise_id: i64,
+    pub reps: i64,
+    pub weight_kg: f64,
+    pub workout_date: String,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +139,7 @@ pub async fn get_workout(
            FROM workout_sets s
            JOIN exercises e ON e.id = s.exercise_id
            WHERE s.workout_id = ?
-           ORDER BY s.id",
+           ORDER BY datetime(s.logged_at), s.id",
     )
     .bind(id)
     .fetch_all(&state.pool)
@@ -141,6 +152,39 @@ pub async fn get_workout(
         notes: row.notes,
         sets,
     }))
+}
+
+/// `GET /workouts/{id}/previous-sets` — for every exercise, the sets of the
+/// last workout before this one that had it.
+///
+/// # Errors
+/// Returns an error if the database query fails.
+pub async fn previous_sets(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Vec<PreviousSet>>> {
+    let sets = sqlx::query_as::<_, PreviousSet>(
+        r"WITH earlier AS (
+              SELECT s.id, s.exercise_id, s.reps, s.weight_kg, s.logged_at,
+                     w.started_at AS workout_date,
+                     DENSE_RANK() OVER (
+                         PARTITION BY s.exercise_id
+                         ORDER BY datetime(w.started_at) DESC, w.id DESC
+                     ) AS age
+              FROM workout_sets s
+              JOIN workouts w ON w.id = s.workout_id
+              WHERE (datetime(w.started_at), w.id) <
+                    (SELECT datetime(started_at), id FROM workouts WHERE id = ?)
+          )
+          SELECT exercise_id, reps, weight_kg, workout_date
+          FROM earlier
+          WHERE age = 1
+          ORDER BY exercise_id, datetime(logged_at), id",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(sets))
 }
 
 /// # Errors
@@ -166,7 +210,7 @@ pub async fn update_workout(
 
 /// # Errors
 /// Returns an error if the database insert fails (e.g. invalid workout or exercise id),
-/// or `BAD_REQUEST` if `set_number`, `reps`, or `weight_kg` are invalid.
+/// or `BAD_REQUEST` if `set_number`, `reps`, `weight_kg` or `logged_at` are invalid.
 pub async fn add_set(
     State(state): State<AppState>,
     Path(workout_id): Path<i64>,
@@ -193,9 +237,16 @@ pub async fn add_set(
         )
             .into());
     }
+    let logged_at = body
+        .logged_at
+        .map(|t| chrono::DateTime::parse_from_rfc3339(&t))
+        .transpose()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid `logged_at`".to_string()))?
+        .map(|t| t.to_utc().format("%Y-%m-%d %H:%M:%S").to_string());
     let set = sqlx::query_as::<_, WorkoutSetRow>(
-        r"INSERT INTO workout_sets (workout_id, exercise_id, set_number, reps, weight_kg)
-           VALUES (?, ?, ?, ?, ?)
+        r"INSERT INTO workout_sets
+               (workout_id, exercise_id, set_number, reps, weight_kg, logged_at)
+           VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
            RETURNING id, exercise_id,
                (SELECT CASE WHEN equipment IS NOT NULL AND equipment != ''
                             THEN name || ' (' || equipment || ')'
@@ -209,6 +260,7 @@ pub async fn add_set(
     .bind(body.set_number)
     .bind(body.reps)
     .bind(body.weight_kg)
+    .bind(logged_at)
     .fetch_one(&state.pool)
     .await?;
     Ok((StatusCode::CREATED, Json(set)))

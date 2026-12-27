@@ -123,6 +123,7 @@ pub fn build_app(state: AppState) -> Router {
                 .patch(workouts::update_workout),
         )
         .route("/workouts/{id}/sets", post(workouts::add_set))
+        .route("/workouts/{id}/previous-sets", get(workouts::previous_sets))
         .route(
             "/workouts/{id}/sets/{set_id}",
             delete(workouts::delete_set).patch(workouts::update_set),

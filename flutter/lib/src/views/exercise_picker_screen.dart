@@ -7,7 +7,11 @@ import '../platform/kv_store.dart' as kv;
 import '../theme.dart';
 
 class ExercisePickerScreen extends StatefulWidget {
-  const ExercisePickerScreen({super.key});
+  const ExercisePickerScreen({super.key, this.inWorkout = const {}});
+
+  /// Exercises the workout already has. Listed last: more sets are added from
+  /// their cards.
+  final Set<int> inWorkout;
 
   @override
   State<ExercisePickerScreen> createState() => _ExercisePickerScreenState();
@@ -107,10 +111,13 @@ class _ExercisePickerScreenState extends State<ExercisePickerScreen> {
       final exercises = await api.listExercises();
       if (mounted) {
         setState(() {
-          _all = exercises;
-          _filtered = exercises;
+          _all = [
+            ...exercises.where((e) => !widget.inWorkout.contains(e.id)),
+            ...exercises.where((e) => widget.inWorkout.contains(e.id)),
+          ];
           _error = null;
         });
+        _filter();
       }
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
@@ -742,7 +749,6 @@ class _ExercisePickerScreenState extends State<ExercisePickerScreen> {
       appBar: AppBar(
         title: TextField(
           controller: _searchCtrl,
-          autofocus: true,
           decoration: const InputDecoration(
             hintText: 'Search exercises…',
             border: InputBorder.none,
@@ -826,6 +832,7 @@ class _ExercisePickerScreenState extends State<ExercisePickerScreen> {
             final sub = [
               if (e.muscleGroup != null) e.muscleGroup!,
               if (e.equipment != null) e.equipment!,
+              if (widget.inWorkout.contains(e.id)) 'In this workout',
             ].join(' • ');
             return ListTile(
               leading: Container(
