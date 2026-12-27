@@ -1,22 +1,13 @@
-//! Tile compilation with `osmium` + mkgmap, ported from gpx2img's
-//! `compile_tiles` (without the dry-run/manifest paths mont doesn't use).
+//! Tile compilation: one `osmium` pass cuts the source data of every tile,
+//! then one mkgmap run builds them all.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use serde_json::json;
 
 use super::geometry::{self, ZOOM};
+use super::jobs::MapJobParams;
 use super::run_command;
-
-/// Options for one tile-compilation run.
-#[derive(Debug, Clone)]
-pub struct CompileParams {
-    pub buffer_km: f64,
-    pub overlap_degrees: f64,
-    pub levels: Option<String>,
-    pub overview_levels: Option<String>,
-    pub style: String,
-}
 
 /// Resolve mkgmap `--levels`/`--overview-levels`, defaulting to the style's
 /// scheme when the caller doesn't override them.
@@ -71,94 +62,56 @@ pub fn mkgmap_command(mkgmap_jar: &Path, args: &[String]) -> Vec<String> {
     command
 }
 
-/// Remove `.img` files under `tile_root` that are not in `tiles`, and delete
-/// child directories left empty. Returns the removed paths in sorted order.
+/// 8-digit zero-padded mkgmap mapname.
+fn mapname(x: u32, y: u32) -> String {
+    format!("{x:04}{y:04}")
+}
+
+fn extract_config(tiles: &[(u32, u32)], buffer_km: f64, overlap_degrees: f64) -> serde_json::Value {
+    let extracts: Vec<_> = tiles
+        .iter()
+        .map(|&(x, y)| {
+            let b = geometry::tile_extract_bounds(x, y, overlap_degrees, ZOOM, buffer_km);
+            json!({
+                "output": format!("{}.osm.pbf", mapname(x, y)),
+                "bbox": [b.min_lon, b.min_lat, b.max_lon, b.max_lat],
+            })
+        })
+        .collect();
+    json!({ "extracts": extracts })
+}
+
+fn mkgmap_config(tiles: &[(u32, u32)], work_dir: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for &(x, y) in tiles {
+        let name = mapname(x, y);
+        let input = work_dir.join(format!("{name}.osm.pbf"));
+        let _ = writeln!(
+            out,
+            "mapname={name}\ndescription=OSM street map\ninput-file={}",
+            input.display()
+        );
+    }
+    out
+}
+
+/// Compile `tiles` into `work_dir`. Returns the image of each tile.
 ///
 /// # Errors
-/// Directory traversal fails.
-pub fn prune_stale_tiles(tile_root: &Path, tiles: &[(u32, u32)]) -> anyhow::Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
-    if !tile_root.is_dir() {
-        return Ok(removed);
-    }
-    let mut imgs = Vec::new();
-    collect_imgs(tile_root, &mut imgs)?;
-    imgs.sort();
-    for img in imgs {
-        let Ok(rel) = img.strip_prefix(tile_root) else {
-            continue;
-        };
-        let mut parts = rel.components();
-        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if parts.next().is_some() {
-            continue;
-        }
-        let std::path::Component::Normal(x_str) = first else {
-            continue;
-        };
-        let Some(x) = x_str.to_string_lossy().parse::<u32>().ok() else {
-            continue;
-        };
-        let std::path::Component::Normal(y_name) = second else {
-            continue;
-        };
-        let y_str = y_name.to_string_lossy();
-        let Some(y) = y_str
-            .strip_suffix(".img")
-            .and_then(|stem| stem.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if !tiles.contains(&(x, y)) {
-            std::fs::remove_file(&img)
-                .with_context(|| format!("Removing stale tile {}", img.display()))?;
-            removed.push(img);
-        }
-    }
-    for entry in std::fs::read_dir(tile_root)? {
-        let dir = entry?.path();
-        if dir.is_dir() && is_empty_dir(&dir) {
-            std::fs::remove_dir(&dir)?;
-        }
-    }
-    Ok(removed)
-}
-
-fn collect_imgs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_imgs(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "img") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn is_empty_dir(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
-}
-
-/// Compile the zoom-11 tiles for a GPX route. Returns the compiled tile list.
-///
-/// # Errors
-/// Missing binaries/jar/input files, GPX parsing, or a failing `osmium` /
-/// mkgmap invocation.
+/// Missing binaries/jar/input files, a failing `osmium` / mkgmap invocation,
+/// or a tile mkgmap did not produce.
 pub async fn compile_tiles(
-    gpx_path: &Path,
+    tiles: &[(u32, u32)],
     osm_pbf_path: &Path,
     mkgmap_jar: &Path,
-    output_dir: &Path,
-    params: &CompileParams,
+    work_dir: &Path,
+    params: &MapJobParams,
     style_dir: Option<&Path>,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> anyhow::Result<Vec<(u32, u32)>> {
+) -> anyhow::Result<Vec<((u32, u32), PathBuf)>> {
     super::require_binary("java")?;
     super::require_binary("osmium")?;
-    anyhow::ensure!(gpx_path.exists(), "Missing GPX: {}", gpx_path.display());
     anyhow::ensure!(
         mkgmap_jar.exists(),
         "Missing mkgmap jar: {}",
@@ -169,94 +122,55 @@ pub async fn compile_tiles(
         "Missing OSM PBF: {}",
         osm_pbf_path.display()
     );
+    std::fs::create_dir_all(work_dir)?;
 
-    let (levels, overview_levels) = resolve_levels(
-        style_dir,
-        params.levels.clone(),
-        params.overview_levels.clone(),
-    );
+    progress(&format!("Cutting map data for {} tiles", tiles.len()));
+    let extract_config_path = work_dir.join("extracts.json");
+    std::fs::write(
+        &extract_config_path,
+        extract_config(tiles, params.buffer_km, params.overlap_degrees).to_string(),
+    )?;
+    run_command(
+        &[
+            "osmium".to_string(),
+            "extract".to_string(),
+            "--overwrite".to_string(),
+            "--config".to_string(),
+            extract_config_path.display().to_string(),
+            "--directory".to_string(),
+            work_dir.display().to_string(),
+            osm_pbf_path.display().to_string(),
+        ],
+        "osmium extract",
+    )
+    .await?;
 
-    let points = geometry::gpx_points(&std::fs::read(gpx_path)?)?;
-    let route_bounds = geometry::parse_gpx_bounds(&points)?;
-    let buffered = geometry::expand_bounds(route_bounds, params.buffer_km)?;
-    let tiles = geometry::tiles_for_bounds(buffered, ZOOM);
-    anyhow::ensure!(!tiles.is_empty(), "No tiles generated for GPX bounds");
-    progress(&format!("Generating {} tiles", tiles.len()));
-
-    let tile_root = output_dir.join("11");
-    std::fs::create_dir_all(&tile_root)?;
-    let stale = prune_stale_tiles(&tile_root, &tiles)?;
-    if !stale.is_empty() {
-        progress(&format!("Removed {} stale tiles", stale.len()));
+    progress(&format!("Building {} tiles with mkgmap", tiles.len()));
+    let mkgmap_config_path = work_dir.join("mkgmap.cfg");
+    std::fs::write(&mkgmap_config_path, mkgmap_config(tiles, work_dir))?;
+    let (levels, overview_levels) = resolve_levels(style_dir, None, None);
+    let mut args = vec![
+        format!("--output-dir={}", work_dir.display()),
+        "--family-id=6324".to_string(),
+        "--product-id=1".to_string(),
+        format!("--levels={levels}"),
+        format!("--overview-levels={overview_levels}"),
+    ];
+    if let Some(style) = style_dir {
+        args.push(format!("--style-file={}", style.display()));
     }
-    let work_dir = output_dir.join("_work");
-    std::fs::create_dir_all(&work_dir)?;
+    args.push("-c".to_string());
+    args.push(mkgmap_config_path.display().to_string());
+    run_command(&mkgmap_command(mkgmap_jar, &args), "mkgmap").await?;
 
-    let total = tiles.len();
-    for (idx, &(x, y)) in tiles.iter().enumerate() {
-        let bbox =
-            geometry::tile_extract_bounds(x, y, params.overlap_degrees, ZOOM, params.buffer_km);
-        let bbox_arg = format!(
-            "{},{},{},{}",
-            bbox.min_lon, bbox.min_lat, bbox.max_lon, bbox.max_lat
-        );
-        let osm_extract = work_dir.join(format!("{x}_{y}.osm.pbf"));
-        // 8-digit zero-padded mkgmap mapname.
-        let mapname = format!("{x:04}{y:04}");
-        let raw_img = work_dir.join(format!("{mapname}.img"));
-        let final_dir = tile_root.join(x.to_string());
-        let final_img = final_dir.join(format!("{y}.img"));
-
-        progress(&format!(
-            "[{}/{}] Extracting tile source data for z11/{x}/{y}",
-            idx + 1,
-            total
-        ));
-        run_command(
-            &[
-                "osmium".to_string(),
-                "extract".to_string(),
-                "--overwrite".to_string(),
-                "--bbox".to_string(),
-                bbox_arg,
-                "--output".to_string(),
-                osm_extract.display().to_string(),
-                osm_pbf_path.display().to_string(),
-            ],
-            &format!("osmium extract z11/{x}/{y}"),
-        )
-        .await?;
-
-        progress(&format!(
-            "[{}/{}] Running mkgmap for z11/{x}/{y}",
-            idx + 1,
-            total
-        ));
-        let mut mkgmap_args = vec![
-            format!("--output-dir={}", work_dir.display()),
-            format!("--mapname={mapname}"),
-            "--description=OSM street map".to_string(),
-            "--family-id=6324".to_string(),
-            "--product-id=1".to_string(),
-            format!("--levels={levels}"),
-            format!("--overview-levels={overview_levels}"),
-        ];
-        if let Some(style) = style_dir {
-            mkgmap_args.push(format!("--style-file={}", style.display()));
-        }
-        mkgmap_args.push(osm_extract.display().to_string());
-        run_command(
-            &mkgmap_command(mkgmap_jar, &mkgmap_args),
-            &format!("mkgmap z11/{x}/{y}"),
-        )
-        .await?;
-
-        std::fs::create_dir_all(&final_dir)?;
-        std::fs::rename(&raw_img, &final_img)
-            .with_context(|| format!("Moving {} to {}", raw_img.display(), final_img.display()))?;
-        let _ = tokio::fs::remove_file(&osm_extract).await;
-    }
-    Ok(tiles)
+    tiles
+        .iter()
+        .map(|&(x, y)| {
+            let img = work_dir.join(format!("{}.img", mapname(x, y)));
+            anyhow::ensure!(img.is_file(), "mkgmap produced no tile for z11/{x}/{y}");
+            Ok(((x, y), img))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -313,30 +227,23 @@ mod tests {
     }
 
     #[test]
-    fn prune_stale_tiles_removes_missing_tiles_and_empty_dirs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tile_root = dir.path().join("11");
-        std::fs::create_dir_all(tile_root.join("1120")).expect("mkdir");
-        std::fs::create_dir_all(tile_root.join("1119")).expect("mkdir");
-        std::fs::write(tile_root.join("1120/672.img"), b"keep").expect("write");
-        std::fs::write(tile_root.join("1119/673.img"), b"stale").expect("write");
+    fn configs_list_every_tile() {
+        let tiles = [(1137, 694), (56, 7)];
+        let config = extract_config(&tiles, 1.0, 0.002);
+        assert_eq!(config["extracts"][0]["output"], "11370694.osm.pbf");
+        assert_eq!(config["extracts"][1]["output"], "00560007.osm.pbf");
+        let bbox: Vec<f64> = config["extracts"][0]["bbox"]
+            .as_array()
+            .expect("bbox")
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect();
+        assert!(bbox[0] < bbox[2] && bbox[1] < bbox[3], "{bbox:?}");
 
-        let removed = prune_stale_tiles(&tile_root, &[(1120, 672)]).expect("prune");
-        assert_eq!(removed, vec![tile_root.join("1119/673.img")]);
-        assert!(tile_root.join("1120/672.img").exists());
-        assert!(!tile_root.join("1119").exists());
-    }
-
-    #[test]
-    fn prune_stale_tiles_ignores_unrelated_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tile_root = dir.path().join("11");
-        std::fs::create_dir_all(&tile_root).expect("mkdir");
-        std::fs::write(tile_root.join("readme.txt"), b"txt").expect("write");
-        std::fs::write(tile_root.join("deep"), b"file at root").expect("write");
-
-        let removed = prune_stale_tiles(&tile_root, &[]).expect("prune");
-        assert!(removed.is_empty());
-        assert!(tile_root.join("readme.txt").exists());
+        assert_eq!(
+            mkgmap_config(&tiles, Path::new("/w")),
+            "mapname=11370694\ndescription=OSM street map\ninput-file=/w/11370694.osm.pbf\n\
+             mapname=00560007\ndescription=OSM street map\ninput-file=/w/00560007.osm.pbf\n"
+        );
     }
 }

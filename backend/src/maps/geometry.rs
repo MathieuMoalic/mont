@@ -314,19 +314,54 @@ pub fn required_tiles_and_bounds(
     let tiles = tiles_for_bounds(buffered, ZOOM);
     anyhow::ensure!(!tiles.is_empty(), "No zoom-11 tiles computed from GPX");
 
-    let mut extracts = tiles
-        .iter()
-        .map(|&(x, y)| tile_extract_bounds(x, y, overlap_degrees, ZOOM, buffer_km));
-    let Some(first) = extracts.next() else {
-        anyhow::bail!("No zoom-11 tiles computed from GPX");
-    };
-    let required = extracts.fold(first, |acc, b| Bounds {
-        min_lat: acc.min_lat.min(b.min_lat),
-        min_lon: acc.min_lon.min(b.min_lon),
-        max_lat: acc.max_lat.max(b.max_lat),
-        max_lon: acc.max_lon.max(b.max_lon),
-    });
+    let required = extract_bounds_for_tiles(&tiles, buffer_km, overlap_degrees)?;
     Ok((tiles, required))
+}
+
+/// Parse a comma-separated `x/y` list of zoom-11 tiles, sorted and without
+/// duplicates.
+///
+/// # Errors
+/// An entry is malformed or outside the zoom-11 grid, or there are none.
+pub fn parse_tile_list(text: &str) -> anyhow::Result<Vec<(u32, u32)>> {
+    let side = 2_u32.pow(ZOOM);
+    let mut tiles = text
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .split_once('/')
+                .and_then(|(x, y)| Some((x.parse::<u32>().ok()?, y.parse::<u32>().ok()?)))
+                .filter(|&(x, y)| x < side && y < side)
+                .with_context(|| format!("Invalid tile: {entry}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(!tiles.is_empty(), "No tiles selected");
+    tiles.sort_unstable();
+    tiles.dedup();
+    Ok(tiles)
+}
+
+/// Union of the padded extract boxes of `tiles`.
+///
+/// # Errors
+/// `tiles` is empty.
+pub fn extract_bounds_for_tiles(
+    tiles: &[(u32, u32)],
+    buffer_km: f64,
+    overlap_degrees: f64,
+) -> anyhow::Result<Bounds> {
+    tiles
+        .iter()
+        .map(|&(x, y)| tile_extract_bounds(x, y, overlap_degrees, ZOOM, buffer_km))
+        .reduce(|acc, b| Bounds {
+            min_lat: acc.min_lat.min(b.min_lat),
+            min_lon: acc.min_lon.min(b.min_lon),
+            max_lat: acc.max_lat.max(b.max_lat),
+            max_lon: acc.max_lon.max(b.max_lon),
+        })
+        .context("No zoom-11 tiles to extract")
 }
 
 #[cfg(test)]
@@ -478,5 +513,16 @@ mod tests {
         let xml = br#"<?xml version="1.0"?><gpx version="1.1"/>"#;
         let points = gpx_points(xml).expect("points");
         assert!(parse_gpx_bounds(&points).is_err());
+    }
+
+    #[test]
+    fn tile_lists_are_sorted_and_checked() {
+        assert_eq!(
+            parse_tile_list("1138/694, 1137/694,1138/694").expect("tiles"),
+            [(1137, 694), (1138, 694)]
+        );
+        for bad in ["", "1137", "1137/x", "2048/1", "-1/5", "1/2/3"] {
+            assert!(parse_tile_list(bad).is_err(), "{bad}");
+        }
     }
 }

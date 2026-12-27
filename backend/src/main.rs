@@ -48,6 +48,15 @@ async fn main() -> anyhow::Result<()> {
         config.jwt_secret = Some(secret);
     }
 
+    match config.jwt_secret.as_deref().map(str::trim) {
+        // Anyone can sign tokens with an empty key.
+        Some("") => anyhow::bail!("MONT_JWT_SECRET is set but empty: check the secret file"),
+        Some(secret) if secret.len() < 32 => {
+            tracing::warn!("MONT_JWT_SECRET is short: use at least 32 random characters");
+        }
+        _ => {}
+    }
+
     log_config(&config);
 
     let pool = make_pool(config.database_path.clone()).await?;
@@ -69,7 +78,11 @@ async fn main() -> anyhow::Result<()> {
     let app = build_app(state.clone());
 
     let listener = TcpListener::bind(config.bind).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -103,7 +116,7 @@ fn hash_password_interactive() -> anyhow::Result<()> {
     println!("\nArgon2 password hash:");
     println!("{hash}");
     println!("\nAdd this to your .env file:");
-    println!("MONT_PASSWORD_HASH=\"{hash}\"");
+    println!("MONT_PASSWORD_HASH='{hash}'");
 
     Ok(())
 }

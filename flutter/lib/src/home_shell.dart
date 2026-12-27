@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'platform/ble_relay.dart' as ble;
 import 'views/calories_screen.dart';
 import 'views/health_screen.dart';
 import 'views/morning_screen.dart';
@@ -14,6 +15,19 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tab = 0;
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onShow: ble.autoSyncOnAppOpen);
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
 
   static const _healthTab = 3;
 

@@ -1,5 +1,26 @@
 mod common;
 
+/// Imports the way the sync driver does: known workouts are skipped.
+async fn import_ble_run(pool: &sqlx::SqlitePool, workout: &mont::ble::store::BleWorkout) -> bool {
+    let start = chrono::DateTime::parse_from_rfc3339(&workout.started_at)
+        .unwrap()
+        .timestamp();
+    let known = mont::ble::store::is_known_workout(
+        pool,
+        &workout.source_file,
+        start,
+        start + workout.duration_s,
+    )
+    .await
+    .unwrap();
+    if !known {
+        mont::ble::store::upsert_ble_run(pool, workout)
+            .await
+            .unwrap();
+    }
+    !known
+}
+
 // A minimal valid GPX with track points every 30 seconds (realistic GPS sampling)
 const SAMPLE_GPX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="GadgetBridge"
@@ -371,9 +392,7 @@ async fn ble_run_import_skips_duplicate_of_existing_run() {
         calories: None,
         treadmill: false,
     };
-    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
-        .await
-        .expect("upsert");
+    let inserted = import_ble_run(&app.pool, &workout).await;
     assert!(!inserted, "duplicate of an existing run must be skipped");
 
     let runs: Vec<serde_json::Value> = app.get("/runs?limit=500").await.json().await.unwrap();
@@ -392,9 +411,7 @@ async fn ble_run_import_skips_duplicate_of_existing_run() {
         calories: None,
         treadmill: false,
     };
-    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &fresh)
-        .await
-        .expect("upsert");
+    let inserted = import_ble_run(&app.pool, &fresh).await;
     assert!(inserted, "a new run must insert");
     let runs: Vec<serde_json::Value> = app.get("/runs?limit=500").await.json().await.unwrap();
     assert_eq!(runs.len(), 2);
@@ -522,9 +539,7 @@ async fn treadmill_import_stores_flagged_run_without_route() {
         calories: Some(650),
         treadmill: true,
     };
-    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
-        .await
-        .unwrap();
+    let inserted = import_ble_run(&app.pool, &workout).await;
     assert!(inserted);
 
     // route stays empty (heatmap skips it), treadmill flag set
@@ -537,9 +552,7 @@ async fn treadmill_import_stores_flagged_run_without_route() {
     assert!(treadmill);
 
     // a second identical treadmill session dedupes instead of duplicating
-    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &workout)
-        .await
-        .unwrap();
+    let inserted = import_ble_run(&app.pool, &workout).await;
     assert!(!inserted, "duplicate treadmill session must be skipped");
 }
 
@@ -585,11 +598,64 @@ async fn dedupe_ignores_same_distance_duration_on_a_different_date() {
         calories: None,
         treadmill: false,
     };
-    let inserted = mont::ble::store::upsert_ble_run(&app.pool, &incoming)
-        .await
-        .unwrap();
+    let inserted = import_ble_run(&app.pool, &incoming).await;
     assert!(
         inserted,
         "a same distance+duration run on a different date must insert"
     );
+}
+
+#[tokio::test]
+async fn exported_gpx_imports_as_the_same_run() {
+    let app = common::TestApp::spawn().await;
+    let original = import_sample(&app).await;
+    let id = original["id"].as_i64().unwrap();
+    let before: serde_json::Value = app.get(&format!("/runs/{id}")).await.json().await.unwrap();
+
+    let res = app.get(&format!("/runs/{id}/gpx")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/gpx+xml");
+    let gpx = res.bytes().await.unwrap().to_vec();
+    assert!(mont::ble::gpx_route::parse_gpx_route(&gpx).is_ok());
+
+    let other = common::TestApp::spawn().await;
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(gpx).file_name("run.gpx"),
+    );
+    let res = other
+        .client
+        .post(other.url("/runs/import"))
+        .bearer_auth(&other.token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let copy: serde_json::Value = res.json().await.unwrap();
+    let id = copy["id"].as_i64().unwrap();
+    let after: serde_json::Value = other
+        .get(&format!("/runs/{id}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    for field in ["started_at", "duration_s", "distance_m", "route"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn gpx_export_without_a_track_is_404() {
+    let app = common::TestApp::spawn().await;
+    assert_eq!(app.get("/runs/999/gpx").await.status(), 404);
+
+    let id = import_sample(&app).await["id"].as_i64().unwrap();
+    sqlx::query("UPDATE runs SET route_json = '[]' WHERE id = ?")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let res = app.get(&format!("/runs/{id}/gpx")).await;
+    assert_eq!(res.status(), 404);
 }

@@ -249,8 +249,11 @@ pub struct SleepNight {
 
 #[derive(Serialize)]
 pub struct HrvNight {
-    /// `[seconds since midnight of `date`, value]`
+    /// `[seconds since midnight of `date`, value]`, from the previous noon to
+    /// this noon: the night the averages below are about.
     points: Vec<(i64, i64)>,
+    /// `[seconds since midnight of `date`, value]` over the calendar day.
+    day_points: Vec<(i64, i64)>,
     night_avg: Option<f64>,
     seven_day_avg: Option<f64>,
     baseline_min: Option<f64>,
@@ -274,8 +277,6 @@ pub struct MorningGlance {
     hrv: HrvNight,
     hr: HrDay,
     steps: Option<i64>,
-    stress_avg: Option<f64>,
-    stress_max: Option<i64>,
     /// Most recent body-mass entry overall, regardless of date — the Morning
     /// tab offers a weigh-in when none was logged today and prefills the last
     /// value.
@@ -297,7 +298,7 @@ struct NightSession {
 
 /// `GET /health/morning?date=YYYY-MM-DD` — the daily morning-glance data:
 /// last night's sleep stages, nightly HRV with 7-day average and baseline,
-/// the day's minute-level heart rate, steps and stress.
+/// the day's minute-level heart rate and steps.
 ///
 /// # Errors
 /// Returns a 400 error for an invalid date, and propagates database errors.
@@ -325,8 +326,21 @@ pub async fn morning(
     let local_day_start = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d")
         .ok()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .and_then(|d| chrono::Local.from_local_datetime(&d).single())
-        .map_or(0, |d| d.timestamp());
+        .and_then(|d| {
+            let phone = params
+                .utc_offset_secs
+                .and_then(chrono::FixedOffset::east_opt);
+            phone.map_or_else(
+                || {
+                    chrono::Local
+                        .from_local_datetime(&d)
+                        .single()
+                        .map(|t| t.timestamp())
+                },
+                |tz| tz.from_local_datetime(&d).single().map(|t| t.timestamp()),
+            )
+        })
+        .unwrap_or(0);
 
     // ── sleep: the watch's own session for this wake-up date (naps share the
     // same midnight; keep the session with the most asleep minutes). No
@@ -450,7 +464,15 @@ pub async fn morning(
         )
     };
 
+    let day_points: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT ts - ?1, value FROM hrv_samples WHERE ts >= ?1 AND ts < ?1 + 86400 ORDER BY ts",
+    )
+    .bind(day_start)
+    .fetch_all(pool)
+    .await?;
+
     let hrv = HrvNight {
+        day_points,
         points: hrv_points
             .iter()
             .map(|(ts, v)| {
@@ -505,7 +527,7 @@ pub async fn morning(
         resting,
     };
 
-    // ── steps + stress for the date
+    // ── steps for the date
     let steps: Option<i64> = sqlx::query_scalar(
         "SELECT SUM(steps) FROM activity_samples WHERE date(ts, 'unixepoch') = ?",
     )
@@ -513,17 +535,10 @@ pub async fn morning(
     .fetch_one(pool)
     .await
     .unwrap_or(None);
-    let (stress_avg, stress_max): (Option<f64>, Option<i64>) = sqlx::query_as(
-        "SELECT AVG(stress), MAX(stress) FROM stress_samples WHERE date(ts, 'unixepoch') = ?",
-    )
-    .bind(&date)
-    .fetch_one(pool)
-    .await
-    .unwrap_or((None, None));
 
     let latest_weight: Option<WeightEntry> = sqlx::query_as(
         "SELECT id, measured_at, weight_kg FROM weight_entries \
-         ORDER BY measured_at DESC LIMIT 1",
+         ORDER BY julianday(measured_at) DESC, id DESC LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -534,8 +549,6 @@ pub async fn morning(
         hrv,
         hr,
         steps,
-        stress_avg,
-        stress_max,
         latest_weight,
     }))
 }
@@ -543,4 +556,7 @@ pub async fn morning(
 #[derive(Deserialize)]
 pub struct MorningQuery {
     date: Option<String>,
+    /// The phone's UTC offset at the start of `date`; the server's own
+    /// timezone when absent.
+    utc_offset_secs: Option<i32>,
 }

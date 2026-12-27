@@ -347,23 +347,23 @@
           script = let
             passwordHashLoader =
               if cfg.passwordHashFile != null
-              then ''export MONT_PASSWORD_HASH="$(cat ${cfg.passwordHashFile})"''
+              then ''MONT_PASSWORD_HASH="$(cat ${cfg.passwordHashFile})"; export MONT_PASSWORD_HASH''
               else "";
             jwtSecretLoader =
               if cfg.jwtSecretFile != null
-              then ''export MONT_JWT_SECRET="$(cat ${cfg.jwtSecretFile})"''
+              then ''MONT_JWT_SECRET="$(cat ${cfg.jwtSecretFile})"; export MONT_JWT_SECRET''
               else "";
             usdaApiKeyLoader =
               if cfg.usdaApiKeyFile != null
-              then ''export MONT_USDA_API_KEY="$(cat ${cfg.usdaApiKeyFile})"''
+              then ''MONT_USDA_API_KEY="$(cat ${cfg.usdaApiKeyFile})"; export MONT_USDA_API_KEY''
               else "";
             llmApiKeyLoader =
               if cfg.llmApiKeyFile != null
-              then ''export MONT_LLM_API_KEY="$(cat ${cfg.llmApiKeyFile})"''
+              then ''MONT_LLM_API_KEY="$(cat ${cfg.llmApiKeyFile})"; export MONT_LLM_API_KEY''
               else "";
             bleAuthKeyLoader =
               if cfg.bleAuthKeyFile != null
-              then ''export MONT_BLE_AUTH_KEY="$(cat ${cfg.bleAuthKeyFile})"''
+              then ''MONT_BLE_AUTH_KEY="$(cat ${cfg.bleAuthKeyFile})"; export MONT_BLE_AUTH_KEY''
               else if cfg.bleAuthKey != null
               then ''export MONT_BLE_AUTH_KEY="${cfg.bleAuthKey}"''
               else "";

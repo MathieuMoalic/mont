@@ -15,6 +15,8 @@ final ValueNotifier<DateTime> lastSyncCompleted = ValueNotifier(
 /// idle. Never set on this platform (no BLE).
 final ValueNotifier<String?> syncPhase = ValueNotifier(null);
 
+const String kWatchMacKey = 'ble_watch_mac';
+
 Future<void> autoSyncIfTriggered() async {}
 
 Future<String> startManualSync() async =>

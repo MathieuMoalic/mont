@@ -116,13 +116,6 @@ fn tz_offset_seconds(b: u8) -> i64 {
     i64::from(quarters) * 900
 }
 
-/// One per-minute stress sample (0x13, auto stress).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StressSample {
-    pub ts: i64,
-    pub stress: u8,
-}
-
 /// One sleep session (0x48, fixed 594-byte records) — layout per GB's
 /// `HuamiSleepSessionSampleProvider.SleepSession`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,21 +197,6 @@ pub fn parse_sleep_sessions(payload: &[u8]) -> Result<Vec<SleepSession>, ParseEr
             }
         })
         .collect())
-}
-
-/// Parse stress-auto payload: one byte per minute starting at `start_epoch`;
-/// `0xFF` marks a minute without a reading.
-#[must_use]
-pub fn parse_stress_samples(payload: &[u8], start_epoch: i64) -> Vec<StressSample> {
-    payload
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b != 0xFF)
-        .map(|(i, b)| StressSample {
-            ts: start_epoch + i64::try_from(i).unwrap_or(0) * 60,
-            stress: *b,
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -183,6 +183,68 @@ class WeightEntry {
   );
 }
 
+class WatchProfile {
+  final DateTime? birthDate;
+  final int? heightCm;
+
+  /// `male`, `female` or `other`.
+  final String? sex;
+  final double? weightKg;
+
+  WatchProfile({this.birthDate, this.heightCm, this.sex, this.weightKg});
+
+  factory WatchProfile.fromJson(Map<String, dynamic> j) => WatchProfile(
+    birthDate: DateTime.tryParse(j['birth_date'] as String? ?? ''),
+    heightCm: j['height_cm'] as int?,
+    sex: j['sex'] as String?,
+    weightKg: (j['weight_kg'] as num?)?.toDouble(),
+  );
+
+  String? get birthDateText => birthDate?.toIso8601String().substring(0, 10);
+
+  Map<String, dynamic> toJson() => {
+    'birth_date': birthDateText,
+    'height_cm': heightCm,
+    'sex': sex,
+  };
+
+  WatchProfile copyWith({DateTime? birthDate, int? heightCm, String? sex}) =>
+      WatchProfile(
+        birthDate: birthDate ?? this.birthDate,
+        heightCm: heightCm ?? this.heightCm,
+        sex: sex ?? this.sex,
+        weightKg: weightKg,
+      );
+}
+
+/// A journal note, caffeine dose or alcoholic drink.
+class HealthLogEntry {
+  final int id;
+  final String kind;
+  final DateTime loggedAt;
+  final String note;
+  final double amount;
+  final double percent;
+
+  HealthLogEntry({
+    required this.id,
+    required this.kind,
+    required this.loggedAt,
+    this.note = '',
+    this.amount = 0,
+    this.percent = 0,
+  });
+
+  factory HealthLogEntry.fromJson(Map<String, dynamic> j) => HealthLogEntry(
+    id: j['id'] as int,
+    kind: j['kind'] as String,
+    loggedAt: DateTime.parse(j['logged_at'] as String).toLocal(),
+    note: j['note'] as String? ?? '',
+    amount: (j['amount'] as num?)?.toDouble() ?? 0,
+    percent: (j['percent'] as num?)?.toDouble() ?? 0,
+  );
+}
+
 class Exercise {
   final int id;
   final String name;

@@ -10,12 +10,16 @@ use serde::Serialize;
 use crate::map_styles;
 use crate::models::AppState;
 
-use super::compile::{self, CompileParams};
-use super::geometry;
+use super::compile;
 use super::osm_source::GeofabrikResolver;
+use super::tile_cache::TileCache;
 
 /// Finished jobs (and their temp dirs) are dropped this long after creation.
 const JOB_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Bounds the memory and disk space of one osmium and mkgmap run, and how much
+/// work a failure loses.
+const TILES_PER_BATCH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -169,40 +173,66 @@ impl Jobs {
         })
     }
 
-    /// Claim a finished job's ZIP for download: removes the job entry and
-    /// returns the ZIP plus temp-dir paths (the caller deletes the temp dir
-    /// after serving). Downloads are single-use, like gpx2img's; unfinished
-    /// and failed jobs stay in the registry so clients can poll again.
+    /// The ZIP of a finished job. It stays available until the job expires, so
+    /// a failed transfer can be retried.
     ///
     /// # Errors
     /// [`DownloadError`] when the job is unknown, unfinished, or failed.
-    pub fn take_download(&self, id: &str) -> Result<(PathBuf, PathBuf), DownloadError> {
-        let mut map = self.lock();
-        let result = match map.get(id).map(|job| job.status) {
-            None => Err(DownloadError::UnknownJob),
-            Some(JobStatus::Done) => match map.remove(id) {
-                Some(job) => match job.zip_path {
-                    Some(zip_path) => Ok((zip_path, job.temp_dir)),
-                    None => Err(DownloadError::Failed("Job produced no ZIP".to_string())),
-                },
-                None => Err(DownloadError::UnknownJob),
-            },
-            Some(JobStatus::Error) => Err(DownloadError::Failed(
-                map.get(id)
-                    .and_then(|job| job.error.clone())
-                    .unwrap_or_else(|| "Job failed".to_string()),
+    pub fn zip_path(&self, id: &str) -> Result<PathBuf, DownloadError> {
+        let (status, zip_path, error) = self
+            .lock()
+            .get(id)
+            .map(|job| (job.status, job.zip_path.clone(), job.error.clone()))
+            .ok_or(DownloadError::UnknownJob)?;
+        match (status, zip_path) {
+            (JobStatus::Done, Some(zip_path)) => Ok(zip_path),
+            (JobStatus::Done | JobStatus::Error, _) => Err(DownloadError::Failed(
+                error.unwrap_or_else(|| "Job produced no ZIP".to_string()),
             )),
-            Some(_) => Err(DownloadError::NotFinished),
-        };
-        drop(map);
-        result
+            _ => Err(DownloadError::NotFinished),
+        }
+    }
+}
+
+const TEMP_DIR_PREFIX: &str = "mont-maps-";
+
+#[must_use]
+pub fn temp_dir_for(job_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{job_id}"))
+}
+
+/// Delete job folders older than [`JOB_TTL`]. The registry is lost on a
+/// restart, so it can't clean up the folders of earlier runs.
+pub fn remove_old_temp_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > JOB_TTL));
+        if is_old
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TEMP_DIR_PREFIX)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
 /// Queue a map-build job to run in the background.
-pub fn spawn(state: AppState, job_id: String, temp_dir: PathBuf, params: MapJobParams) {
+pub fn spawn(
+    state: AppState,
+    job_id: String,
+    temp_dir: PathBuf,
+    tiles: Vec<(u32, u32)>,
+    params: MapJobParams,
+) {
     tokio::spawn(async move {
-        if let Err(error) = run_pipeline(&state, &job_id, &temp_dir, &params).await {
+        if let Err(error) = run_pipeline(&state, &job_id, &temp_dir, &tiles, &params).await {
             let detail = format!("{error:#}");
             state.maps_jobs.log(&job_id, &format!("Error: {detail}"));
             state.maps_jobs.fail(&job_id, &detail);
@@ -214,6 +244,7 @@ async fn run_pipeline(
     state: &AppState,
     job_id: &str,
     temp_dir: &Path,
+    tiles: &[(u32, u32)],
     params: &MapJobParams,
 ) -> anyhow::Result<()> {
     state.maps_jobs.set_running(job_id);
@@ -222,14 +253,49 @@ async fn run_pipeline(
     let id_for_progress = job_id.to_string();
     let progress = move |message: &str| jobs_for_progress.log(&id_for_progress, message);
 
-    let gpx_path = temp_dir.join("upload.gpx");
-    let gpx_bytes = tokio::fs::read(&gpx_path).await?;
-    let points = geometry::gpx_points(&gpx_bytes)?;
-    // Fail fast on routes that produce no tiles, before any downloads happen.
-    geometry::required_tiles_and_bounds(&points, params.buffer_km, params.overlap_degrees)?;
+    let jar = state
+        .config
+        .mkgmap_jar
+        .clone()
+        .expect("validated at job creation");
+    let cache = TileCache::new(&state.config.osm_cache_dir(), params, &jar);
+    let missing = if params.refresh_osm {
+        tiles.to_vec()
+    } else {
+        cache.missing(tiles).await
+    };
+    progress(&format!(
+        "{} tiles needed, {} already built",
+        tiles.len(),
+        tiles.len() - missing.len()
+    ));
+    if !missing.is_empty() {
+        let work_dir = temp_dir.join("work");
+        let built = build_tiles(state, params, &jar, &missing, &cache, &work_dir, &progress).await;
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        built?;
+    }
 
+    progress("Packaging ZIP archive");
+    let zip_path = temp_dir.join("11.zip");
+    zip_tiles(&cache, tiles, &zip_path)?;
+    state.maps_jobs.finish(job_id, zip_path);
+    Ok(())
+}
+
+/// Build `tiles` into `cache`, a batch at a time.
+async fn build_tiles(
+    state: &AppState,
+    params: &MapJobParams,
+    jar: &Path,
+    tiles: &[(u32, u32)],
+    cache: &TileCache,
+    work_dir: &Path,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(work_dir).await?;
     let style_dir = if params.style == "cheetah-topo" {
-        map_styles::extract_style("CheetahTopo", &temp_dir.join("styles"))?
+        map_styles::extract_style("CheetahTopo", &work_dir.join("styles"))?
     } else {
         None
     };
@@ -238,87 +304,57 @@ async fn run_pipeline(
         "CheetahTopo style files are missing from this build"
     );
 
-    let resolver = GeofabrikResolver::new(state.config.osm_cache_dir());
-    let resolution = resolver
+    let resolution = GeofabrikResolver::new(state.config.osm_cache_dir())
         .resolve(
             &state.http,
-            &points,
+            tiles,
             &super::osm_source::ResolveOptions {
                 buffer_km: params.buffer_km,
                 overlap_degrees: params.overlap_degrees,
                 refresh_osm: params.refresh_osm,
             },
-            temp_dir,
-            &progress,
+            work_dir,
+            progress,
         )
         .await?;
 
-    let jar = state
-        .config
-        .mkgmap_jar
-        .clone()
-        .expect("validated at job creation");
-    compile::compile_tiles(
-        &gpx_path,
-        &resolution.pbf_path,
-        &jar,
-        temp_dir,
-        &CompileParams {
-            buffer_km: params.buffer_km,
-            overlap_degrees: params.overlap_degrees,
-            levels: None,
-            overview_levels: None,
-            style: params.style.clone(),
-        },
-        style_dir.as_deref(),
-        &progress,
-    )
-    .await?;
-
-    progress("Packaging ZIP archive");
-    let zip_path = temp_dir.join("11.zip");
-    zip_tiles(&temp_dir.join("11"), &zip_path)?;
-    state.maps_jobs.finish(job_id, zip_path);
+    for (index, batch) in tiles.chunks(TILES_PER_BATCH).enumerate() {
+        if tiles.len() > TILES_PER_BATCH {
+            let done = index * TILES_PER_BATCH;
+            progress(&format!("{done} of {} tiles built", tiles.len()));
+        }
+        let batch_dir = work_dir.join(format!("batch-{index}"));
+        let built = compile::compile_tiles(
+            batch,
+            &resolution.pbf_path,
+            jar,
+            &batch_dir,
+            params,
+            style_dir.as_deref(),
+            progress,
+        )
+        .await?;
+        for (tile, img) in &built {
+            cache.store(*tile, img).await?;
+        }
+        tokio::fs::remove_dir_all(&batch_dir).await?;
+    }
     Ok(())
 }
 
-/// Zip the `11/` tile tree into `zip_path`, with `11/` as the archive root
-/// (the layout Gadgetbridge expects on the watch).
+/// Zip the tiles as `11/<x>/<y>.img`, the layout the watch expects.
 ///
 /// # Errors
 /// Filesystem or zip-writing failures.
-fn zip_tiles(tile_root: &Path, zip_path: &Path) -> anyhow::Result<()> {
-    let prefix = tile_root.file_name().map_or_else(
-        || "11".to_string(),
-        |name: &std::ffi::OsStr| name.to_string_lossy().into_owned(),
-    );
-    let file = std::fs::File::create(zip_path)?;
-    let mut writer = zip::ZipWriter::new(file);
+fn zip_tiles(cache: &TileCache, tiles: &[(u32, u32)], zip_path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(!tiles.is_empty(), "No tiles to package");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(zip_path)?);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-
-    let mut added = 0_usize;
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![tile_root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path);
-            }
-        }
+    for &(x, y) in tiles {
+        writer.start_file(format!("11/{x}/{y}.img"), options)?;
+        std::io::Write::write_all(&mut writer, &std::fs::read(cache.path((x, y)))?)?;
     }
-    // Deterministic archive order.
-    files.sort();
-    for path in files {
-        let rel = path.strip_prefix(tile_root)?;
-        writer.start_file(format!("{prefix}/{}", rel.display()), options)?;
-        std::io::Write::write_all(&mut writer, &std::fs::read(&path)?)?;
-        added += 1;
-    }
-    anyhow::ensure!(added > 0, "No tiles produced to package");
     writer.finish()?;
     Ok(())
 }
@@ -328,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn job_lifecycle_insert_snapshot_take_download() {
+    fn job_lifecycle_insert_snapshot_download() {
         let jobs = Jobs::new();
         let temp = tempfile::tempdir().expect("tempdir");
         let temp_dir = temp.path().to_path_buf();
@@ -344,64 +380,79 @@ mod tests {
 
         // Not finished yet.
         assert!(matches!(
-            jobs.take_download("job1"),
+            jobs.zip_path("job1"),
             Err(DownloadError::NotFinished)
         ));
 
         // Failed jobs surface their error on download.
         jobs.fail("job1", "boom");
         assert!(matches!(
-            jobs.take_download("job1"),
+            jobs.zip_path("job1"),
             Err(DownloadError::Failed(message)) if message == "boom"
         ));
 
-        // Done jobs yield the zip once, then the job is gone.
         jobs.insert("job2".to_string(), temp_dir.clone());
         let zip_path = temp_dir.join("11.zip");
-        std::fs::write(&zip_path, b"zip").expect("write zip");
         jobs.finish("job2", zip_path.clone());
         assert!(jobs.snapshot("job2").expect("snapshot").ready);
-        let (taken_zip, taken_temp) = jobs.take_download("job2").expect("download");
-        assert_eq!(taken_zip, zip_path);
-        assert_eq!(taken_temp, temp_dir);
-        assert!(jobs.snapshot("job2").is_none());
-        assert!(matches!(
-            jobs.take_download("job2"),
-            Err(DownloadError::UnknownJob)
-        ));
+        for _ in 0..2 {
+            assert_eq!(jobs.zip_path("job2").expect("download"), zip_path);
+        }
 
         assert!(matches!(
-            jobs.take_download("unknown"),
+            jobs.zip_path("unknown"),
             Err(DownloadError::UnknownJob)
         ));
     }
 
     #[test]
-    fn zip_tiles_packages_11_tree() {
+    fn only_old_job_folders_are_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old = SystemTime::now() - JOB_TTL - std::time::Duration::from_secs(60);
+        for (name, aged) in [
+            ("mont-maps-old", true),
+            ("mont-maps-new", false),
+            ("other", true),
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).expect("mkdir");
+            if aged {
+                std::fs::File::open(&dir)
+                    .and_then(|f| f.set_modified(old))
+                    .expect("age the folder");
+            }
+        }
+        remove_old_temp_dirs(root.path());
+        assert!(!root.path().join("mont-maps-old").exists());
+        assert!(root.path().join("mont-maps-new").exists());
+        assert!(root.path().join("other").exists());
+    }
+
+    #[tokio::test]
+    async fn zip_tiles_packages_the_watch_layout() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let tile_root = temp.path().join("11");
-        std::fs::create_dir_all(tile_root.join("1120")).expect("mkdir");
-        std::fs::write(tile_root.join("1120/672.img"), b"tile").expect("write");
-        std::fs::write(tile_root.join("readme.txt"), b"txt").expect("write");
+        let params = MapJobParams {
+            style: "default".to_string(),
+            buffer_km: 1.0,
+            overlap_degrees: 0.002,
+            refresh_osm: false,
+        };
+        let cache = TileCache::new(temp.path(), &params, Path::new("/mkgmap.jar"));
+        let img = temp.path().join("built.img");
+        std::fs::write(&img, b"tile").expect("write");
+        for tile in [(1120, 672), (1120, 673), (1137, 694)] {
+            cache.store(tile, &img).await.expect("store");
+        }
 
         let zip_path = temp.path().join("11.zip");
-        zip_tiles(&tile_root, &zip_path).expect("zip");
-
-        let file = std::fs::File::open(&zip_path).expect("open zip");
-        let mut archive = zip::ZipArchive::new(file).expect("archive");
+        zip_tiles(&cache, &[(1120, 672), (1137, 694)], &zip_path).expect("zip");
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&zip_path).expect("open")).expect("archive");
         let names: Vec<String> = (0..archive.len())
             .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
             .collect();
-        // Everything under 11/ is packaged (matches gpx2img's make_archive).
-        assert_eq!(names, vec!["11/1120/672.img", "11/readme.txt"]);
-    }
+        assert_eq!(names, ["11/1120/672.img", "11/1137/694.img"]);
 
-    #[test]
-    fn zip_tiles_without_tiles_is_an_error() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let tile_root = temp.path().join("11");
-        std::fs::create_dir_all(&tile_root).expect("mkdir");
-        let zip_path = temp.path().join("11.zip");
-        assert!(zip_tiles(&tile_root, &zip_path).is_err());
+        assert!(zip_tiles(&cache, &[], &zip_path).is_err());
     }
 }

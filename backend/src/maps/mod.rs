@@ -5,6 +5,7 @@ pub mod compile;
 pub mod geometry;
 pub mod jobs;
 pub mod osm_source;
+pub mod tile_cache;
 
 pub use jobs::Jobs;
 

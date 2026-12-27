@@ -9,7 +9,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../api.dart' as api;
 import '../lap_splits.dart';
 import '../models.dart';
+import '../platform/file_saver.dart' show saveFile;
+import '../watch_map_upload.dart';
 import 'settings_screen.dart';
+import 'watch_maps_screen.dart';
 
 class RunDetailScreen extends StatefulWidget {
   const RunDetailScreen({super.key, required this.runId});
@@ -48,6 +51,39 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
         _error = e.toString();
         _loading = false;
       });
+    }
+  }
+
+  String _gpxName(RunDetail run) =>
+      'Run ${run.startedAt.toLocal().toString().substring(0, 10)} '
+      '${(run.distanceM / 1000).toStringAsFixed(1)} km.gpx';
+
+  void _showProblem(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> _sendToWatch(RunDetail run) async {
+    try {
+      final gpx = await api.getRunGpx(run.id);
+      if (!mounted) return;
+      if (WatchMapUpload.instance.busy) {
+        _showProblem('Another route is being sent to the watch');
+        return;
+      }
+      WatchMapUpload.instance.pick((bytes: gpx, name: _gpxName(run)));
+      await Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (_) => const WatchMapsScreen()));
+    } catch (e) {
+      if (mounted) _showProblem('Could not load the route: $e');
+    }
+  }
+
+  Future<void> _exportGpx(RunDetail run) async {
+    try {
+      final gpx = await api.getRunGpx(run.id);
+      await saveFile(gpx, _gpxName(run), mimeType: 'application/gpx+xml');
+    } catch (e) {
+      if (mounted) _showProblem('Export failed: $e');
     }
   }
 
@@ -200,6 +236,19 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
       appBar: AppBar(
         title: Text(run.startedAt.toLocal().toString().substring(0, 10)),
         actions: [
+          if (run.route.isNotEmpty) ...[
+            if (watchBleSupported)
+              IconButton(
+                icon: const Icon(Icons.send_to_mobile),
+                tooltip: 'Send to watch',
+                onPressed: () => _sendToWatch(run),
+              ),
+            IconButton(
+              icon: const Icon(Icons.file_download_outlined),
+              tooltip: 'Export GPX',
+              onPressed: () => _exportGpx(run),
+            ),
+          ],
           IconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Delete',

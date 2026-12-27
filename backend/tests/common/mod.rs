@@ -77,6 +77,7 @@ impl TestApp {
             ble_fetch_lookback_days: 30,
             ble_sessions_dir: None,
             ble_session_timeout_secs: 300,
+            ble_timeouts: mont::config::BleTimeouts::default(),
             mkgmap_jar: None,
             osm_cache_dir: None,
         };
@@ -97,7 +98,14 @@ impl TestApp {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
 
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

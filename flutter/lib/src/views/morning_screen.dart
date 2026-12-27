@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 
@@ -11,8 +13,9 @@ import 'weight_input_dialog.dart';
 /// the stats previously checked in Gadgetbridge every morning.
 class MorningScreen extends StatefulWidget {
   final VoidCallback? onWeightSaved;
+  final DateTime Function() now;
 
-  const MorningScreen({super.key, this.onWeightSaved});
+  const MorningScreen({super.key, this.onWeightSaved, this.now = DateTime.now});
 
   @override
   State<MorningScreen> createState() => _MorningScreenState();
@@ -22,7 +25,11 @@ class _MorningScreenState extends State<MorningScreen> {
   /// Today — the backend attributes last night's sleep to the wake-up date and
   /// falls back to the most recent known night while the session hasn't synced
   /// yet, so today's key always shows the latest night plus today's HR/steps.
-  DateTime _date = DateTime.now();
+  late DateTime _date = widget.now();
+
+  /// Whether the screen moves on to the new day after midnight.
+  bool _followToday = true;
+  late final AppLifecycleListener _lifecycle;
   Map<String, dynamic>? _data;
   double? _latestWeightKg;
   String? _latestWeightAt;
@@ -46,12 +53,12 @@ class _MorningScreenState extends State<MorningScreen> {
     return '$y-$m-$day';
   }
 
-  bool get _isToday => _dateStr == _fmtDate(DateTime.now());
+  bool get _isToday => _dateStr == _fmtDate(widget.now());
 
   /// "Today", "Yesterday", or the weekday name for older days.
   String get _dayTitle {
     if (_isToday) return 'Today';
-    final now = DateTime.now();
+    final now = widget.now();
     if (_dateStr == _fmtDate(dayOffset(now, -1))) {
       return 'Yesterday';
     }
@@ -74,13 +81,27 @@ class _MorningScreenState extends State<MorningScreen> {
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(onShow: _load);
     _load();
   }
 
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
+    if (_followToday && !_isToday) {
+      setState(() {
+        _date = widget.now();
+        _data = null;
+      });
+    }
+    final date = _dateStr;
     try {
-      final data = await api.getMorning(_dateStr);
-      if (!mounted) return;
+      final data = await api.getMorning(date);
+      if (!mounted || date != _dateStr) return;
       final latest = data['latest_weight'] as Map<String, dynamic>?;
       setState(() {
         _data = data;
@@ -89,7 +110,7 @@ class _MorningScreenState extends State<MorningScreen> {
         _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || date != _dateStr) return;
       setState(() => _error = '$e');
     }
   }
@@ -98,6 +119,7 @@ class _MorningScreenState extends State<MorningScreen> {
     if (days > 0 && _isToday) return; // never into the future
     setState(() {
       _date = dayOffset(_date, days);
+      _followToday = _isToday;
       _data = null;
     });
     _load();
@@ -111,7 +133,7 @@ class _MorningScreenState extends State<MorningScreen> {
     final at = _latestWeightAt;
     if (at == null) return true;
     final parsed = DateTime.parse(at);
-    final now = DateTime.now();
+    final now = widget.now();
     return parsed.year != now.year ||
         parsed.month != now.month ||
         parsed.day != now.day;
@@ -236,7 +258,9 @@ class _MorningScreenState extends State<MorningScreen> {
   Widget _hrvSection(Map<String, dynamic> data) {
     final nightAvg =
         (data['hrv'] as Map<String, dynamic>?)?['night_avg'] as num?;
-    return _section(nightAvg == null ? 'HRV' : 'HRV · ${nightAvg.round()} ms');
+    return _section(
+      nightAvg == null ? 'HRV' : 'HRV · night ${nightAvg.round()} ms',
+    );
   }
 
   /// Steps as an inline section title — the number needs no card of its own.
@@ -451,240 +475,139 @@ class _MorningScreenState extends State<MorningScreen> {
     ),
   );
 
-  // ── HRV ───────────────────────────────────────────────────────────────────
+  // ── HRV and HR ────────────────────────────────────────────────────────────
 
   Widget _hrvCard(Map<String, dynamic> data) {
     final hrv = data['hrv'] as Map<String, dynamic>?;
     if (hrv == null) return const SizedBox.shrink();
-    final points = (hrv['points'] as List? ?? [])
-        .map((e) => List.from(e as List))
-        .toList();
-    final spots = points
-        .map(
-          (p) => FlSpot(
-            (p[0] as num).toDouble() / 3600.0, // hours since midnight
-            (p[1] as num).toDouble(),
-          ),
-        )
-        .toList();
-
-    // The HRV night starts in the evening; show it against the sleep window
-    // when the date has one, else against a default 00:00–08:15 night window
-    // (e.g. today, whose session the watch finalizes later). Spots outside
-    // the window are dropped — fl_chart won't draw a line whose first point
-    // is out of bounds.
-    double sleepStartHours = 0;
-    double sleepEndHours = 0;
-    final sleep = data['sleep'] as Map<String, dynamic>?;
-    final dayStart =
-        DateTime(_date.year, _date.month, _date.day).millisecondsSinceEpoch ~/
-        1000;
-    final ws = sleep?['window_start'] as int?;
-    final we = sleep?['window_end'] as int?;
-    var useSleepWindow = false;
-    if (ws != null && we != null) {
-      sleepStartHours = (ws - dayStart) / 3600.0;
-      sleepEndHours = (we - dayStart) / 3600.0;
-      useSleepWindow = sleepEndHours > sleepStartHours;
-    }
-    var plotted = spots.where((s) => s.x >= 0 && s.x <= 8.25).toList();
-    var xMin = 0.0;
-    var xMax = 8.25;
-    if (useSleepWindow) {
-      final inWindow = spots
-          .where((s) => s.x >= sleepStartHours && s.x <= sleepEndHours)
-          .toList();
-      if (inWindow.isNotEmpty) {
-        plotted = inWindow;
-        xMin = sleepStartHours;
-        xMax = sleepEndHours;
-      }
-    }
-    final xInterval = _xInterval(xMax - xMin);
-    final visibleValues = plotted.map((s) => s.y).toList();
-    final yMin = visibleValues.isEmpty
-        ? 0.0
-        : (((visibleValues.reduce((a, b) => a < b ? a : b) - 10) / 20).floor() *
-                  20)
-              .clamp(0.0, 200.0)
-              .toDouble();
-    final yMax = visibleValues.isEmpty
-        ? 0.0
-        : (((visibleValues.reduce((a, b) => a > b ? a : b) + 10) / 20).ceil() *
-                  20)
-              .toDouble();
-    final yInterval = _niceInterval(yMax - yMin);
-
-    return _card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (plotted.isNotEmpty)
-            SizedBox(
-              height: 88,
-              child: LineChart(
-                LineChartData(
-                  minX: xMin,
-                  maxX: xMax,
-                  minY: yMin,
-                  maxY: yMax,
-                  titlesData: _titles(
-                    xInterval: xInterval,
-                    yInterval: yInterval,
-                    unit: '',
-                    hideLabelAtX: xMax,
-                  ),
-                  gridData: FlGridData(
-                    show: true,
-                    verticalInterval: xInterval,
-                    horizontalInterval: yInterval,
-                    getDrawingHorizontalLine: (v) =>
-                        const FlLine(color: Colors.white12, strokeWidth: 1),
-                  ),
-                  borderData: FlBorderData(
-                    show: true,
-                    border: const Border(
-                      bottom: BorderSide(color: Colors.white24),
-                      left: BorderSide(color: Colors.white24),
-                    ),
-                  ),
-                  clipData: const FlClipData.all(),
-                  lineTouchData: _touch(),
-                  lineBarsData: [
-                    LineChartBarData(
-                      spots: plotted,
-                      color: Colors.redAccent,
-                      dotData: const FlDotData(show: false),
-                      barWidth: 2,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          if (plotted.isEmpty) const Text('No HRV data'),
-        ],
-      ),
+    final spots = _daySpots(hrv['day_points'] ?? hrv['points']);
+    final values = spots.map((s) => s.y);
+    final empty = values.isEmpty;
+    return _dayChartCard(
+      spots: spots,
+      color: Colors.tealAccent,
+      unit: 'ms',
+      emptyText: 'No HRV data',
+      min: empty ? null : values.reduce(math.min),
+      avg: empty ? null : values.reduce((a, b) => a + b) / values.length,
+      max: empty ? null : values.reduce(math.max),
     );
   }
 
-  // ── HR ────────────────────────────────────────────────────────────────────
-
   Widget _hrCard(Map<String, dynamic>? hr) {
     if (hr == null) return const SizedBox.shrink();
-    final points = (hr['points'] as List? ?? [])
-        .map((e) => List.from(e as List))
-        .toList();
-    final avg = hr['avg'] as num?;
-    final spots = points
-        .map(
-          (p) => FlSpot(
-            (p[0] as num).toDouble() / 3600.0, // hours since midnight
-            (p[1] as num).toDouble(),
-          ),
-        )
-        .toList();
+    return _dayChartCard(
+      spots: _daySpots(hr['points']),
+      color: Colors.red,
+      unit: 'bpm',
+      emptyText: 'No HR data',
+      min: hr['min'] as num?,
+      avg: hr['avg'] as num?,
+      max: hr['max'] as num?,
+    );
+  }
 
-    final values = spots.map((s) => s.y).toList();
-    final dataMax = values.isEmpty
-        ? 100.0
-        : values.reduce((a, b) => a > b ? a : b);
-    final dataMin = values.isEmpty
-        ? 40.0
-        : values.reduce((a, b) => a < b ? a : b);
-    final yMin = (((dataMin - 10) / 10).floor() * 10)
-        .clamp(30.0, 60.0)
-        .toDouble();
-    final yMax = (((dataMax + 15) / 10).ceil() * 10)
-        .clamp(60.0, 220.0)
-        .toDouble();
+  /// `[seconds since midnight, value]` pairs as chart points in hours.
+  List<FlSpot> _daySpots(dynamic points) => [
+    for (final p in points as List? ?? const [])
+      if ((p[0] as num) >= 0)
+        FlSpot((p[0] as num) / 3600.0, (p[1] as num).toDouble()),
+  ];
+
+  Widget _dayChartCard({
+    required List<FlSpot> spots,
+    required Color color,
+    required String unit,
+    required String emptyText,
+    required num? min,
+    required num? avg,
+    required num? max,
+  }) {
+    if (spots.isEmpty) return _card(child: Text(emptyText));
+    final values = spots.map((s) => s.y);
+    final yMin = math.max(
+      0.0,
+      ((values.reduce(math.min) - 10) / 10).floor() * 10.0,
+    );
+    final yMax = ((values.reduce(math.max) + 15) / 10).ceil() * 10.0;
     final yInterval = _niceInterval(yMax - yMin);
 
     // X axis hugs the data: whole-hour bounds around the first/last sample
     // instead of a fixed 0–24 h span that is mostly empty during the day.
-    final xs = spots.map((s) => s.x).toList();
-    final xMin = xs.isEmpty
-        ? 0.0
-        : xs.reduce((a, b) => a < b ? a : b).floorToDouble();
-    var xMax = xs.isEmpty
-        ? 24.0
-        : xs.reduce((a, b) => a > b ? a : b).ceilToDouble();
-    if (xMax - xMin < 1) xMax = xMin + 1;
+    final xMin = spots.first.x.floorToDouble();
+    final xMax = math.max(xMin + 1, spots.last.x.ceilToDouble());
     final xInterval = _xInterval(xMax - xMin);
 
     return _card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (spots.isNotEmpty)
-            SizedBox(
-              height: 108,
-              child: LineChart(
-                LineChartData(
-                  minX: xMin,
-                  maxX: xMax,
-                  minY: yMin,
-                  maxY: yMax,
-                  titlesData: _titles(
-                    xInterval: xInterval,
-                    yInterval: yInterval,
-                    unit: '',
-                    hideLabelAtX: xMax,
+          SizedBox(
+            height: 108,
+            child: LineChart(
+              LineChartData(
+                minX: xMin,
+                maxX: xMax,
+                minY: yMin,
+                maxY: yMax,
+                titlesData: _titles(
+                  xInterval: xInterval,
+                  yInterval: yInterval,
+                  unit: '',
+                  hideLabelAtX: xMax,
+                ),
+                gridData: FlGridData(
+                  show: true,
+                  verticalInterval: xInterval,
+                  horizontalInterval: yInterval,
+                  getDrawingHorizontalLine: (v) =>
+                      const FlLine(color: Colors.white12, strokeWidth: 1),
+                ),
+                borderData: FlBorderData(
+                  show: true,
+                  border: const Border(
+                    bottom: BorderSide(color: Colors.white24),
+                    left: BorderSide(color: Colors.white24),
                   ),
-                  gridData: FlGridData(
-                    show: true,
-                    verticalInterval: xInterval,
-                    horizontalInterval: yInterval,
-                    getDrawingHorizontalLine: (v) =>
-                        const FlLine(color: Colors.white12, strokeWidth: 1),
-                  ),
-                  borderData: FlBorderData(
-                    show: true,
-                    border: const Border(
-                      bottom: BorderSide(color: Colors.white24),
-                      left: BorderSide(color: Colors.white24),
-                    ),
-                  ),
-                  clipData: const FlClipData.all(),
-                  lineTouchData: _touch(),
-                  extraLinesData: ExtraLinesData(
-                    horizontalLines: [
-                      if (avg != null)
-                        HorizontalLine(
-                          y: avg.toDouble(),
-                          color: Colors.redAccent,
-                          dashArray: [6, 4],
-                          label: HorizontalLineLabel(
-                            show: true,
-                            labelResolver: (_) => 'avg ${avg.round()}',
-                          ),
+                ),
+                clipData: const FlClipData.all(),
+                lineTouchData: _touch(),
+                extraLinesData: ExtraLinesData(
+                  horizontalLines: [
+                    if (avg != null)
+                      HorizontalLine(
+                        y: avg.toDouble(),
+                        color: color.withValues(alpha: 0.7),
+                        dashArray: [6, 4],
+                        label: HorizontalLineLabel(
+                          show: true,
+                          labelResolver: (_) => 'avg ${avg.round()}',
                         ),
-                    ],
-                  ),
-                  lineBarsData: [
-                    LineChartBarData(
-                      spots: spots,
-                      color: Colors.red,
-                      dotData: const FlDotData(show: false),
-                      barWidth: 1.5,
-                    ),
+                      ),
                   ],
                 ),
+                lineBarsData: [
+                  LineChartBarData(
+                    spots: spots,
+                    color: color,
+                    dotData: FlDotData(show: spots.length < 3),
+                    barWidth: 1.5,
+                  ),
+                ],
               ),
             ),
-          if (spots.isEmpty) const Text('No HR data'),
+          ),
           const SizedBox(height: 6),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
-              _stat('${hr['min'] ?? '--'} bpm', 'Minimum'),
-              _stat(avg == null ? '--' : '${avg.round()} bpm', 'Average'),
-              _stat('${hr['max'] ?? '--'} bpm', 'Maximum'),
+              _stat('${min?.round() ?? '--'} $unit', 'Minimum'),
+              _stat('${avg?.round() ?? '--'} $unit', 'Average'),
+              _stat('${max?.round() ?? '--'} $unit', 'Maximum'),
             ],
           ),
         ],
       ),
     );
   }
-
-  // ── day ───────────────────────────────────────────────────────────────────
 }

@@ -1,6 +1,7 @@
 use crate::rate_limit::{RateLimitState, rate_limit_middleware};
 use crate::routes::{
-    auth, ble, calories, exercises, health, hyrox, issues, maps, meals, runs, weight, workouts,
+    auth, ble, calories, exercises, health, health_log, hyrox, issues, maps, meals, profile, runs,
+    weight, workouts,
 };
 use crate::{
     auth_middleware::require_auth,
@@ -57,11 +58,17 @@ pub fn build_app(state: AppState) -> Router {
 
     let rate_limit_state = RateLimitState::new();
 
+    // Their bodies carry passwords, login tokens or the watch key, so they must
+    // stay out of the payload log.
+    let secret_routes = Router::new()
+        .route("/ble/companion-config", get(ble::companion_config_handler))
+        .route_layer(from_fn_with_state(state.clone(), require_auth))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/refresh", post(auth::refresh));
+
     let public_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/version", get(version))
-        .route("/auth/login", post(auth::login))
-        .route("/auth/refresh", post(auth::refresh))
         .route("/ble/ws", get(ble::ws_handler));
 
     let protected_routes = Router::new()
@@ -84,6 +91,14 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ble/sync-log", get(ble::sync_log_handler))
         .route("/health/daily", get(health::list_daily_health))
         .route("/health/morning", get(health::morning))
+        .route(
+            "/health/log",
+            get(health_log::list_health_log).post(health_log::create_health_log_entry),
+        )
+        .route(
+            "/health/log/{id}",
+            patch(health_log::update_health_log_entry).delete(health_log::delete_health_log_entry),
+        )
         .route(
             "/health/pictures",
             post(health::upload_picture).get(health::list_pictures),
@@ -180,10 +195,15 @@ pub fn build_app(state: AppState) -> Router {
             "/calories/targets",
             get(calories::get_nutrition_targets).put(calories::update_nutrition_targets),
         )
+        .route(
+            "/profile",
+            get(profile::get_profile).put(profile::update_profile),
+        )
         .route("/runs", get(runs::list_runs).delete(runs::delete_all_runs))
         .route("/runs/prs", get(runs::personal_records))
         .route("/runs/import", post(runs::import_run))
         .route("/runs/heatmap", get(runs::heatmap))
+        .route("/runs/{id}/gpx", get(runs::export_gpx))
         .route("/maps/ready", get(maps::ready))
         .route("/maps/jobs", post(maps::create_job))
         .route("/maps/jobs/{id}", get(maps::job_status))
@@ -199,12 +219,13 @@ pub fn build_app(state: AppState) -> Router {
     Router::new()
         .merge(public_routes)
         .merge(protected_routes)
+        .route_layer(from_fn(log_payloads))
+        .merge(secret_routes)
         .fallback(serve_embedded_web)
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024)) // 10 MB limit
         .layer(from_fn_with_state(rate_limit_state, rate_limit_middleware))
         .layer(request_id_layer)
         .layer(from_fn(access_log))
-        .layer(from_fn(log_payloads))
         .layer(cors_layer(&state.config))
 }

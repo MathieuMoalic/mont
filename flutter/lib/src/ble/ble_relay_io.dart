@@ -11,6 +11,8 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../api.dart' as api;
 import '../auth.dart' as auth;
+import '../platform/call_alerts.dart';
+import '../platform/kv_store.dart' as kv;
 import '../watch_map_install.dart' as watch_map_install;
 
 /// Runs a BLE relay session when the debug trigger file exists.
@@ -30,6 +32,9 @@ final ValueNotifier<DateTime> lastSyncCompleted = ValueNotifier(
 /// transport phases come from the relay session, fetch detail from the
 /// server's progress events.
 final ValueNotifier<String?> syncPhase = ValueNotifier(null);
+
+/// Where the address of the last synced watch is remembered.
+const String kWatchMacKey = 'ble_watch_mac';
 
 Future<void> autoSyncIfTriggered() async {
   if (!kDebugMode) return;
@@ -106,6 +111,9 @@ Future<void> autoSyncIfTriggered() async {
 /// server-side; this guard just avoids the pointless attempt).
 bool _syncInFlight = false;
 
+/// Set while [runTransferSession] uses the watch.
+bool _transferInFlight = false;
+
 /// Manual sync for the debug tab: connects to the watch through the backend
 /// and returns a one-line outcome.
 Future<String> startManualSync() async {
@@ -139,6 +147,7 @@ Future<String> startManualSync() async {
 Future<void> autoSyncOnAppOpen() async {
   if (!kDebugMode && !Platform.isAndroid && !Platform.isIOS) return;
   if (_mapInstallRunning || _watchBusy || _syncInFlight) return; // watch busy
+  if (_transferInFlight || (activeWatchTransfer?.isAlive ?? false)) return;
   if (auth.Auth.refreshToken == null || auth.Auth.refreshToken!.isEmpty) {
     return;
   }
@@ -175,8 +184,8 @@ Future<void> autoSyncOnAppOpen() async {
 /// Debug trigger for the fully automated map install: builds tiles on the
 /// backend from a GPX stored in the app documents dir, then transfers them
 /// over the watch hotspot + FTP (held BLE session, Wi-Fi join, upload).
-/// Trigger JSON: `{"map_install": {"gpx": "test.gpx", "ssid": "…",
-/// "password": "…", "style": "cheetah-topo"}}`.
+/// Trigger JSON: `{"map_install": {"gpx": "test.gpx",
+/// "style": "cheetah-topo"}}`.
 Future<void> _triggeredMapInstall(
   Map<String, dynamic> cfg,
   String docsPath,
@@ -198,18 +207,16 @@ Future<void> _triggeredMapInstall(
 
   try {
     final gpxName = (cfg['gpx'] as String?) ?? 'test.gpx';
-    final ssid = (cfg['ssid'] as String?) ?? 'mont-hotspot';
-    final password = (cfg['password'] as String?) ?? 'transfer123';
     final style = (cfg['style'] as String?) ?? 'cheetah-topo';
 
     final gpxBytes = await File('$docsPath/$gpxName').readAsBytes();
     log('GPX loaded (${gpxBytes.length} bytes), building tiles…');
 
     final jobId = await api.startMapJob(gpxBytes, gpxName, style: style);
-    Map<String, dynamic> job;
     while (true) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      job = await api.getMapJob(jobId);
+      final job = await api.getMapJob(jobId);
+      if (job == null) throw Exception('Build job lost');
       for (final line in (job['logs'] as List? ?? const [])) {
         log('build | $line');
       }
@@ -233,8 +240,6 @@ Future<void> _triggeredMapInstall(
         RegExp(r'\.gpx$', caseSensitive: false),
         '',
       ),
-      ssid: ssid,
-      password: password,
       log: log,
     );
     // Grep target for the adb debug loop.
@@ -244,6 +249,18 @@ Future<void> _triggeredMapInstall(
     // Grep target for the adb debug loop.
     // ignore: avoid_print
     print('MAP_RESULT: fail error=$e');
+  }
+}
+
+/// Null when the login is fresh, otherwise why the session can't start.
+Future<String?> _renewLogin() async {
+  try {
+    await api.renewSession();
+    return null;
+  } on api.SessionExpiredException {
+    return 'no_auth';
+  } catch (_) {
+    return 'server_unreachable';
   }
 }
 
@@ -263,9 +280,9 @@ Future<Map<String, dynamic>> runRelaySession({
   required Duration timeout,
   String source = 'sync',
 }) async {
-  final refreshed = await auth.Auth.tryRefresh();
-  if (!refreshed || auth.Auth.token == null) {
-    return {'status': 'fail', 'reason': 'no_auth'};
+  final loginProblem = await _renewLogin();
+  if (loginProblem != null) {
+    return {'status': 'fail', 'reason': loginProblem};
   }
   final wsBase = api.baseUrl.replaceFirst('http', 'ws');
   final wsUrl = '$wsBase/ble/ws?token=${auth.Auth.token}&source=$source';
@@ -285,14 +302,19 @@ Future<Map<String, dynamic>> runTransferSession({
   required List<Map<String, dynamic>> actions,
   Duration timeout = const Duration(seconds: 150),
 }) async {
-  final refreshed = await auth.Auth.tryRefresh();
-  if (!refreshed || auth.Auth.token == null) {
-    return {'status': 'fail', 'reason': 'no_auth'};
+  final loginProblem = await _renewLogin();
+  if (loginProblem != null) {
+    return {'status': 'fail', 'reason': loginProblem};
   }
   final wsBase = api.baseUrl.replaceFirst('http', 'ws');
   final wsUrl = '$wsBase/ble/ws?token=${auth.Auth.token}&source=transfer';
   final session = _RelaySession(wsUrl, timeout, controls: actions);
-  return session.run();
+  _transferInFlight = true;
+  try {
+    return await session.run();
+  } finally {
+    _transferInFlight = false;
+  }
 }
 
 /// A live held transfer session (hotspot + FTP running on the watch).
@@ -330,9 +352,9 @@ Future<Map<String, dynamic>> startHeldWatchTransfer({
   required List<Map<String, dynamic>> actions,
   Duration timeout = const Duration(minutes: 15),
 }) async {
-  final refreshed = await auth.Auth.tryRefresh();
-  if (!refreshed || auth.Auth.token == null) {
-    return {'status': 'fail', 'reason': 'no_auth'};
+  final loginProblem = await _renewLogin();
+  if (loginProblem != null) {
+    return {'status': 'fail', 'reason': loginProblem};
   }
   final wsBase = api.baseUrl.replaceFirst('http', 'ws');
   final wsUrl = '$wsBase/ble/ws?token=${auth.Auth.token}&source=transfer';
@@ -418,10 +440,11 @@ class _RelaySession {
       if (!_finished) syncPhase.value = _phase;
     });
     try {
+      await CallAlerts.pause();
       final ws = WebSocketChannel.connect(Uri.parse(wsUrl));
       _ws = ws;
       await ws.ready.timeout(const Duration(seconds: 15));
-      _log('ws connected to $wsUrl');
+      _log('ws connected');
 
       ws.stream.listen(
         (frame) {
@@ -437,6 +460,7 @@ class _RelaySession {
       _sendEvent({
         'k': 'hello',
         'platform': Platform.operatingSystem,
+        'utc_offset_secs': DateTime.now().timeZoneOffset.inSeconds,
         if (controls.isNotEmpty) ...{'controls': controls, 'hold': hold},
       });
 
@@ -446,18 +470,15 @@ class _RelaySession {
       return await _done!.future;
     } catch (e) {
       _log('run() failed: $e');
-      return {
-        'status': 'fail',
-        'reason': 'exception',
-        'error': '$e',
-        'phase': _phase,
-      };
+      _finish(ok: false, reason: 'exception: $e');
+      return await _done!.future;
     } finally {
       _phasePublisher?.cancel();
       // Held sessions outlive their actions — keep the banner up while the
       // watch is still held; otherwise the session is over.
       if (_finished) syncPhase.value = null;
       await _cleanup();
+      await CallAlerts.resume();
     }
   }
 
@@ -546,7 +567,8 @@ class _RelaySession {
             _finish(ok: true, reason: 'controls_done');
           }
         case 'shutdown':
-          _finish(ok: true, reason: 'shutdown:${cmd['reason'] ?? ''}');
+          final reason = cmd['reason'] ?? '';
+          _finish(ok: reason == 'session_complete', reason: 'shutdown:$reason');
         case 'session_busy':
           _finish(ok: false, reason: 'watch_busy');
         case 'progress':
@@ -614,6 +636,7 @@ class _RelaySession {
     established = true;
     _device = device;
     _phase = 'connected';
+    await kv.setString(kWatchMacKey, mac);
 
     device.cancelWhenDisconnected(
       device.mtu.listen((mtu) => _sendEvent({'k': 'mtu', 'mtu': mtu})),
@@ -681,10 +704,10 @@ class _RelaySession {
   }
 
   BluetoothCharacteristic? _findCharacteristic(String uuid) {
-    final wanted = uuid.toLowerCase();
+    final wanted = Guid(uuid).str128;
     for (final s in _device?.servicesList ?? []) {
       for (final c in s.characteristics) {
-        if (c.uuid.str.toLowerCase() == wanted) return c;
+        if (c.uuid.str128 == wanted) return c;
       }
     }
     return null;
@@ -788,6 +811,9 @@ class _RelaySession {
       // The session died before the actions finished — still resolve the
       // caller so the UI does not hang.
       firstResult.complete(outcome);
+    }
+    if (_runMoreDone != null && !_runMoreDone!.isCompleted) {
+      _runMoreDone!.complete(outcome);
     }
     _done!.complete(outcome);
   }

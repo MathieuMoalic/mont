@@ -105,7 +105,7 @@ class WatchWifiPlugin(private val context: Context) : MethodChannel.MethodCallHa
             override fun onUnavailable() {
                 runOnMain {
                     if (!answered.getAndSet(true)) {
-                        result.error("unavailable", "Could not connect to $ssid (timeout)", null)
+                        result.error("unavailable", "The phone did not join the watch Wi-Fi \"$ssid\" in time", null)
                     }
                 }
             }

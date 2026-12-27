@@ -1,20 +1,17 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, Uint8List, defaultTargetPlatform, kIsWeb;
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api.dart' as api;
-import '../ble/ble_relay_io.dart' as ble_relay;
+import '../map_tiles.dart';
+import '../platform/file_saver.dart' show saveFile;
 import '../platform/gpx_picker.dart' show pickGpxFile;
-import '../platform/map_zip_saver.dart' show saveMapZip;
 import '../watch_map_install.dart' show WatchMapInstaller;
-import 'watch_transfer_section.dart' show kHotspotPasswordKey, kHotspotSsidKey;
+import '../watch_map_upload.dart';
+import 'watch_area_screen.dart';
 
 /// GPX route upload to the watch runs over BLE — Android/iOS only.
-bool get _bleSupported =>
+bool get watchBleSupported =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS);
@@ -24,8 +21,8 @@ const List<({String value, String label})> _styles = [
   (value: 'default', label: 'Default (generic)'),
 ];
 
-/// Build Zepp OS watch map tiles (`11/<x>/<y>.img`) from a GPX route and
-/// download them as a ZIP, ready for `/mnt/data/map/` on the watch.
+/// Sends a GPX route to the watch, with or without the map tiles around it, or
+/// the map tiles of an area.
 class WatchMapsScreen extends StatefulWidget {
   const WatchMapsScreen({super.key});
 
@@ -39,216 +36,127 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
     text: '0.002',
   );
   final ScrollController _logScroll = ScrollController();
+  final WatchMapUpload _upload = WatchMapUpload.instance;
 
   bool? _serverReady;
-  ({List<int> bytes, String name})? _gpx;
   String _style = 'cheetah-topo';
   bool _refreshOsm = false;
-  String? _sendError;
-
-  String? _jobId;
-  String _status = 'idle'; // idle | queued | running | done | error
-  final List<String> _logs = [];
-  bool _downloading = false;
-  bool _uploading = false;
-  bool _sending = false;
-  bool _autoUpload = false; // build-then-upload ("with tiles" button)
-  Uint8List? _zipBytes;
-  Timer? _pollTimer;
-
-  /// Sends the picked GPX to the watch over BLE (file-transfer service).
-  /// The route appears in the watch's workout routes list.
-  Future<void> _sendRoute() async {
-    final gpx = _gpx;
-    if (gpx == null || _sending || _jobActive) return;
-    setState(() {
-      _sending = true;
-      _sendError = null;
-      _logs.add('Sending route to watch over BLE…');
-    });
-    try {
-      final name = gpx.name.replaceFirst(
-        RegExp(r'\.gpx$', caseSensitive: false),
-        '',
-      );
-      final outcome = await ble_relay.runTransferSession(
-        actions: [
-          {'k': 'file_send', 'name': name, 'data': base64Encode(gpx.bytes)},
-        ],
-      );
-      final results =
-          (outcome['controls_results'] as List?)
-              ?.whereType<Map<String, dynamic>>()
-              .toList() ??
-          const [];
-      for (final r in results) {
-        if (r['status'] != 'ok') {
-          throw Exception(r['error'] ?? r['status'] ?? 'failed');
-        }
-      }
-      if (!mounted) return;
-      setState(() => _sending = false);
-      _log('Route sent ✓ — check the watch routes list');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _sending = false;
-        _sendError = 'Send failed: $e';
-      });
-    }
-  }
-
-  /// Appends a line to the on-screen progress log.
-  void _log(String line) {
-    setState(() => _logs.add(line));
-    _scrollLogToBottom();
-  }
+  bool _resendAll = false;
+  bool _saving = false;
+  String? _inputError;
 
   @override
   void initState() {
     super.initState();
+    _upload.addListener(_onUploadChanged);
     _checkReady();
   }
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
+    _upload.removeListener(_onUploadChanged);
     _bufferCtrl.dispose();
     _overlapCtrl.dispose();
     _logScroll.dispose();
     super.dispose();
   }
 
-  Future<void> _checkReady() async {
-    try {
-      final ready = await api.mapsReady();
-      if (!mounted) return;
-      setState(() => _serverReady = ready);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _serverReady = false);
-    }
-  }
-
-  Future<void> _pickGpx() async {
-    final picked = await pickGpxFile();
-    if (!mounted) return;
-    setState(() => _gpx = picked);
-  }
-
-  bool get _jobActive => _status == 'queued' || _status == 'running';
-
-  /// "With map tiles" — builds the tile set, then auto-installs it on the
-  /// watch (hotspot + FTP). Needs the hotspot credentials from Settings.
-  Future<void> _buildAndUpload() async {
-    if (_gpx == null || _jobActive || _uploading || _sending) return;
-    final prefs = await SharedPreferences.getInstance();
-    final ssid = (prefs.getString(kHotspotSsidKey) ?? '').trim();
-    final password = prefs.getString(kHotspotPasswordKey) ?? '';
-    if (ssid.isEmpty || password.length < 8) {
-      setState(() {
-        _sendError =
-            'Set the hotspot name and password first (Advanced → Watch Wi-Fi)';
-      });
-      return;
-    }
-    setState(() {
-      _sendError = null;
-      _autoUpload = true;
-    });
-    await _startJob();
-  }
-
-  Future<void> _startJob() async {
-    final gpx = _gpx;
-    if (gpx == null || _jobActive) return;
-    final double bufferKm;
-    final double overlapDegrees;
-    try {
-      bufferKm = double.parse(_bufferCtrl.text.trim());
-      overlapDegrees = double.parse(_overlapCtrl.text.trim());
-    } on FormatException {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Buffer and overlap must be numbers')),
-      );
-      return;
-    }
-    setState(() {
-      _logs.clear();
-      _logs.add('Uploading ${gpx.name}...');
-      _status = 'queued';
-    });
-    try {
-      final jobId = await api.startMapJob(
-        gpx.bytes,
-        gpx.name,
-        style: _style,
-        bufferKm: bufferKm,
-        overlapDegrees: overlapDegrees,
-        refreshOsm: _refreshOsm,
-      );
-      if (!mounted) return;
-      setState(() => _jobId = jobId);
-      _pollTimer?.cancel();
-      _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
-      await _poll();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _status = 'error';
-        _logs.add('Error: $e');
-      });
-    }
-  }
-
-  Future<void> _poll() async {
-    final jobId = _jobId;
-    if (jobId == null) return;
-    try {
-      final job = await api.getMapJob(jobId);
-      if (!mounted) return;
-      final status = (job['status'] ?? '').toString();
-      final logs = ((job['logs'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList();
-      setState(() {
-        _status = status;
-        _logs
-          ..clear()
-          ..addAll(logs);
-      });
-      _scrollLogToBottom();
-      if (status == 'done' || status == 'error') {
-        _pollTimer?.cancel();
-      }
-      if (status == 'done' && _autoUpload) {
-        _autoUpload = false;
-        unawaited(_uploadToWatch());
-      }
-    } catch (_) {
-      // Transient network hiccup: keep polling until the job resolves.
-    }
-  }
-
-  void _scrollLogToBottom() {
+  void _onUploadChanged() {
+    setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_logScroll.hasClients) return;
       _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
     });
   }
 
-  Future<void> _download() async {
-    final jobId = _jobId;
-    if (jobId == null || _downloading) return;
-    setState(() => _downloading = true);
+  Future<void> _checkReady() async {
+    bool ready;
     try {
-      final bytes = await api.downloadMapZip(jobId);
-      await saveMapZip(bytes, '11.zip');
-      if (!mounted) return;
+      ready = await api.mapsReady();
+    } catch (_) {
+      ready = false;
+    }
+    if (mounted) setState(() => _serverReady = ready);
+  }
+
+  Future<void> _pickGpx() async {
+    final picked = await pickGpxFile();
+    if (picked == null) return;
+    _upload.pick(picked);
+    if (mounted) setState(() => _inputError = null);
+  }
+
+  Future<void> _pickArea() async {
+    final uploaded = _resendAll
+        ? <TileXY>{}
+        : await WatchMapInstaller.uploadedTiles();
+    if (!mounted) return;
+    final tiles = await Navigator.of(context).push<Set<TileXY>>(
+      MaterialPageRoute(
+        builder: (_) => WatchAreaScreen(
+          uploaded: uploaded,
+          initial: _upload.area ?? const {},
+          confirmLabel: WatchMapInstaller.isSupported
+              ? 'Upload to watch'
+              : 'Build tiles',
+        ),
+      ),
+    );
+    if (tiles == null || _upload.busy) return;
+    _upload.pickArea(tiles);
+    if (!mounted) return;
+    await (WatchMapInstaller.isSupported ? _uploadWithTiles() : _buildOnly());
+  }
+
+  MapBuildSettings? _settings() {
+    final bufferKm = double.tryParse(_bufferCtrl.text.trim());
+    final overlapDegrees = double.tryParse(_overlapCtrl.text.trim());
+    final valid = bufferKm != null && overlapDegrees != null;
+    setState(
+      () => _inputError = valid ? null : 'Buffer and overlap must be numbers',
+    );
+    if (!valid) return null;
+    return (style: _style, bufferKm: bufferKm, overlapDegrees: overlapDegrees);
+  }
+
+  Future<void> _uploadWithTiles() async {
+    final settings = _settings();
+    if (settings == null) return;
+    final started = _upload.upload(
+      settings,
+      refreshOsm: _refreshOsm,
+      resendAll: _resendAll,
+    );
+    // A retry continues where the first attempt stopped.
+    setState(() {
+      _refreshOsm = false;
+      _resendAll = false;
+    });
+    await started;
+  }
+
+  Future<void> _buildOnly() async {
+    final settings = _settings();
+    if (settings != null) {
+      await _upload.build(settings, refreshOsm: _refreshOsm);
+    }
+  }
+
+  Future<void> _saveZip() async {
+    setState(() => _saving = true);
+    try {
+      final bytes = await _upload.zip();
+      if (bytes == null) return;
+      final saved = await saveFile(
+        bytes,
+        '11.zip',
+        mimeType: 'application/zip',
+      );
+      if (!mounted || !saved) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Saved 11.zip — copy it to /mnt/data/map/ on the watch',
+            'Saved 11.zip — unpack it into /mnt/data/map/res/scl/ on the watch',
           ),
         ),
       );
@@ -256,58 +164,42 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Download failed: $e')));
+      ).showSnackBar(SnackBar(content: Text('Saving failed: $e')));
     } finally {
-      if (mounted) setState(() => _downloading = false);
+      if (mounted) setState(() => _saving = false);
     }
   }
 
-  /// Downloads the built ZIP (consuming the job) and installs it onto the
-  /// watch: hotspot + FTP over BLE, join the watch Wi-Fi, FTP-upload.
-  Future<void> _uploadToWatch() async {
-    final jobId = _jobId;
-    if (jobId == null || _uploading || !WatchMapInstaller.isSupported) return;
-    final prefs = await SharedPreferences.getInstance();
-    final ssid = (prefs.getString(kHotspotSsidKey) ?? '').trim();
-    final password = prefs.getString(kHotspotPasswordKey) ?? '';
-    if (ssid.isEmpty || password.length < 8) {
-      setState(() {
-        _sendError =
-            'Set the hotspot name and password first (Advanced → Watch Wi-Fi)';
-      });
-      _log(
-        'Set the hotspot name and password in Settings → Watch transfer first',
-      );
-      return;
-    }
-
-    setState(() => _uploading = true);
-    try {
-      _log('Downloading built tiles…');
-      _zipBytes = await api.downloadMapZip(jobId);
-      final gpx = _gpx;
-      if (gpx == null) {
-        throw Exception('GPX disappeared — pick it again');
-      }
-      await WatchMapInstaller.installFromZip(
-        zipBytes: _zipBytes!,
-        routeBytes: Uint8List.fromList(gpx.bytes),
-        routeName: gpx.name.replaceFirst(
-          RegExp(r'\.gpx$', caseSensitive: false),
-          '',
-        ),
-        ssid: ssid,
-        password: password,
-        log: _log,
-      );
-      _log('Map installed ✓ — check the watch map app');
-    } catch (e) {
-      _log('Upload failed: $e');
-      // The job's download was consumed; a new build is needed to retry.
-      setState(() => _status = 'error');
-    } finally {
-      if (mounted) setState(() => _uploading = false);
-    }
+  Widget _statusCard() {
+    final colors = Theme.of(context).colorScheme;
+    final error = _inputError ?? _upload.error;
+    final (icon, text, background, foreground) = switch (error) {
+      final e? => (
+        Icons.error_outline,
+        e,
+        colors.errorContainer,
+        colors.onErrorContainer,
+      ),
+      null when _upload.success != null => (
+        Icons.check_circle_outline,
+        _upload.success!,
+        colors.primaryContainer,
+        colors.onPrimaryContainer,
+      ),
+      _ => (
+        Icons.hourglass_empty,
+        _upload.logs.lastOrNull ?? 'Starting…',
+        colors.surfaceContainerHighest,
+        colors.onSurface,
+      ),
+    };
+    return Card(
+      color: background,
+      child: ListTile(
+        leading: Icon(icon, color: foreground),
+        title: Text(text, style: TextStyle(color: foreground)),
+      ),
+    );
   }
 
   Widget _logPanel() {
@@ -322,7 +214,7 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
       child: SingleChildScrollView(
         controller: _logScroll,
         child: Text(
-          _logs.isEmpty ? 'Idle.' : _logs.join('\n'),
+          _upload.logs.isEmpty ? 'Idle.' : _upload.logs.join('\n'),
           style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
         ),
       ),
@@ -332,7 +224,11 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
   @override
   Widget build(BuildContext context) {
     final ready = _serverReady;
-    final idle = !_jobActive && !_uploading && !_sending;
+    final gpx = _upload.gpx;
+    final area = _upload.area;
+    final step = _upload.step;
+    final idle = !_upload.busy;
+    final canStart = _upload.hasSource && idle;
     Widget spinner() => const SizedBox(
       width: 16,
       height: 16,
@@ -349,13 +245,29 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.route_outlined),
-              title: Text(_gpx?.name ?? 'No GPX selected'),
+              title: Text(gpx?.name ?? 'No GPX selected'),
               subtitle: const Text('Pick a GPX route to upload'),
               trailing: TextButton(
-                onPressed: _pickGpx,
+                onPressed: idle ? _pickGpx : null,
                 child: const Text('Pick'),
               ),
             ),
+            if (ready)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.grid_on_outlined),
+                title: Text(
+                  area == null
+                      ? 'No area selected'
+                      : '${area.length} map '
+                            '${area.length == 1 ? 'square' : 'squares'} selected',
+                ),
+                subtitle: const Text('Or choose an area on the map'),
+                trailing: TextButton(
+                  onPressed: idle ? _pickArea : null,
+                  child: const Text('Choose'),
+                ),
+              ),
             if (ready == false)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
@@ -369,35 +281,36 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
             const SizedBox(height: 4),
             if (WatchMapInstaller.isSupported) ...[
               FilledButton.icon(
-                onPressed: (_gpx != null && idle && ready == true)
-                    ? _buildAndUpload
-                    : null,
-                icon: (_jobActive || _uploading)
+                onPressed: canStart && ready ? _uploadWithTiles : null,
+                icon:
+                    step == MapUploadStep.building ||
+                        step == MapUploadStep.installing
                     ? spinner()
                     : const Icon(Icons.map_outlined),
-                label: Text(
-                  _jobActive
-                      ? 'Building tiles…'
-                      : _uploading
-                      ? 'Uploading tiles…'
-                      : 'Upload route + map tiles',
-                ),
+                label: Text(switch (step) {
+                  MapUploadStep.building => 'Building tiles…',
+                  MapUploadStep.installing => 'Uploading to the watch…',
+                  _ when area != null => 'Upload map tiles',
+                  _ => 'Upload route + map tiles',
+                }),
               ),
               const SizedBox(height: 8),
             ],
-            if (_bleSupported) ...[
+            if (watchBleSupported) ...[
               FilledButton.tonalIcon(
-                onPressed: (_gpx != null && idle) ? _sendRoute : null,
-                icon: _sending
+                onPressed: gpx != null && idle ? _upload.sendRoute : null,
+                icon: step == MapUploadStep.sendingRoute
                     ? spinner()
                     : const Icon(Icons.navigation_outlined),
                 label: Text(
-                  _sending ? 'Sending route…' : 'Upload route only (no tiles)',
+                  step == MapUploadStep.sendingRoute
+                      ? 'Sending route…'
+                      : 'Upload route only (no tiles)',
                 ),
               ),
               const SizedBox(height: 4),
             ],
-            if (!WatchMapInstaller.isSupported && !_bleSupported)
+            if (!WatchMapInstaller.isSupported && !watchBleSupported)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text(
@@ -406,14 +319,11 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
                   style: TextStyle(color: Colors.grey),
                 ),
               ),
-            if (_sendError != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  _sendError!,
-                  style: const TextStyle(color: Colors.redAccent),
-                ),
-              ),
+            if (_upload.busy ||
+                _inputError != null ||
+                _upload.error != null ||
+                _upload.success != null)
+              _statusCard(),
             const SizedBox(height: 8),
             ExpansionTile(
               initiallyExpanded: false,
@@ -451,7 +361,7 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
                         keyboardType: const TextInputType.numberWithOptions(
                           decimal: true,
                         ),
-                        enabled: !_jobActive,
+                        enabled: idle,
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -465,7 +375,7 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
                         keyboardType: const TextInputType.numberWithOptions(
                           decimal: true,
                         ),
-                        enabled: !_jobActive,
+                        enabled: idle,
                       ),
                     ),
                   ],
@@ -477,32 +387,39 @@ class _WatchMapsScreenState extends State<WatchMapsScreen> {
                     'Re-download Geofabrik data instead of using the cache',
                   ),
                   value: _refreshOsm,
-                  onChanged: _jobActive
-                      ? null
-                      : (v) => setState(() => _refreshOsm = v ?? false),
+                  onChanged: idle
+                      ? (v) => setState(() => _refreshOsm = v ?? false)
+                      : null,
                 ),
+                if (WatchMapInstaller.isSupported)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Upload all tiles again'),
+                    subtitle: const Text(
+                      'Use this if the map is missing on the watch, '
+                      'for example after a factory reset',
+                    ),
+                    value: _resendAll,
+                    onChanged: idle
+                        ? (v) => setState(() => _resendAll = v ?? false)
+                        : null,
+                  ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
-                  onPressed: (_gpx != null && !_jobActive) ? _startJob : null,
+                  onPressed: canStart && ready ? _buildOnly : null,
                   icon: const Icon(Icons.build_outlined),
                   label: Text(
-                    _jobActive ? 'Building...' : 'Generate tiles only',
+                    step == MapUploadStep.building
+                        ? 'Building…'
+                        : 'Generate tiles only',
                   ),
                 ),
-                if (_status == 'done') ...[
+                if (_upload.hasBuild && idle) ...[
                   const SizedBox(height: 8),
                   OutlinedButton.icon(
-                    onPressed: (_downloading || _uploading || _zipBytes != null)
-                        ? null
-                        : _download,
+                    onPressed: _saving ? null : _saveZip,
                     icon: const Icon(Icons.download_outlined),
                     label: const Text('Download 11.zip'),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'The built ZIP is single-use — start a new build to '
-                    'transfer or download again.',
-                    style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                 ],
                 const SizedBox(height: 12),

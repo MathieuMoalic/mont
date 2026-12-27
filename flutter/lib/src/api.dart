@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show Uint8List, kDebugMode, kIsWeb;
 import 'package:http/http.dart' as http;
 
 import './platform/kv_store.dart' as kv;
+import './map_tiles.dart';
 import './models.dart';
 
 const String _envBaseUrl = String.fromEnvironment(
@@ -18,6 +19,8 @@ final String _defaultBaseUrl = _envBaseUrl.isNotEmpty
     : (kDebugMode ? _devBaseUrl : _prodBaseUrl);
 
 const _kApiBaseUrlKey = 'api_base_url';
+const kAuthTokenKey = 'auth_token';
+const kRefreshTokenKey = 'refresh_token';
 
 String _baseUrl = _defaultBaseUrl;
 String? _authToken;
@@ -29,6 +32,9 @@ void Function()? onAuthFailure;
 void setRefreshToken(String? token) {
   _refreshToken = token;
 }
+
+String? get authToken => _authToken;
+String? get refreshToken => _refreshToken;
 
 String get baseUrl => _baseUrl;
 
@@ -69,70 +75,49 @@ Map<String, String> _headers() => {
   if (_authToken != null) 'Authorization': 'Bearer $_authToken',
 };
 
-Future<bool>? _refreshInFlight;
-
-/// Try to refresh the access token using the stored refresh token.
-/// Returns true if successful.
-Future<bool> _tryRefreshToken() async {
-  if (_refreshToken == null || _refreshToken!.isEmpty) {
-    if (kDebugMode) {
-      print(
-        'Token refresh skipped: null=${_refreshToken == null}, empty=${_refreshToken?.isEmpty}',
-      );
-    }
-    return false;
-  }
-
-  final inFlight = _refreshInFlight;
-  if (inFlight != null) {
-    if (kDebugMode) print('Token refresh awaiting in-flight refresh...');
-    return await inFlight;
-  }
-
-  Future<bool> doRefresh() async {
-    try {
-      if (kDebugMode) print('Attempting token refresh...');
-      final (newToken, newRefreshToken) = await refreshAccessToken(
-        _refreshToken!,
-      );
-      _authToken = newToken;
-      await kv.setString('auth_token', newToken);
-      if (newRefreshToken != null && newRefreshToken.isNotEmpty) {
-        _refreshToken = newRefreshToken;
-        await kv.setString('refresh_token', newRefreshToken);
-      }
-      if (kDebugMode) print('Token refresh successful');
-      return true;
-    } catch (e) {
-      if (kDebugMode) print('Token refresh failed: $e');
-      return false;
-    }
-  }
-
-  _refreshInFlight = doRefresh().whenComplete(() {
-    _refreshInFlight = null;
-  });
-  return await _refreshInFlight!;
+/// The server no longer accepts this login.
+class SessionExpiredException implements Exception {
+  @override
+  String toString() => 'Session expired. Please log in again.';
 }
 
-/// Handle 401 response: try to refresh token and retry, or trigger auth failure
+Future<void>? _renewalInFlight;
+
+/// Exchange the refresh token for a new access token. Throws
+/// [SessionExpiredException] only when the server rejects the login; any
+/// other failure (offline, timeout, server error) leaves the login usable.
+Future<void> renewSession() =>
+    _renewalInFlight ??= _renewSession().whenComplete(() {
+      _renewalInFlight = null;
+    });
+
+Future<void> _renewSession() async {
+  final current = _refreshToken;
+  if (current == null || current.isEmpty) throw SessionExpiredException();
+  final (newToken, newRefreshToken) = await refreshAccessToken(current);
+  _authToken = newToken;
+  await kv.setString(kAuthTokenKey, newToken);
+  if (newRefreshToken != null && newRefreshToken.isNotEmpty) {
+    _refreshToken = newRefreshToken;
+    await kv.setString(kRefreshTokenKey, newRefreshToken);
+  }
+}
+
+/// Handle 401 response: renew the session and retry, or trigger auth failure
 Future<http.Response> _handleUnauthorized(
   Future<http.Response> Function() request,
 ) async {
   final res = await request();
-  if (res.statusCode == 401) {
-    final refreshed = await _tryRefreshToken();
-    if (refreshed) {
-      // Retry the request with new token
-      final retry = await request();
-      if (retry.statusCode != 401) return retry;
-    }
-
-    // Refresh failed (or retry still unauthorized), trigger auth failure callback
+  if (res.statusCode != 401) return res;
+  try {
+    await renewSession();
+    final retry = await request();
+    if (retry.statusCode != 401) return retry;
+    throw SessionExpiredException();
+  } on SessionExpiredException {
     onAuthFailure?.call();
-    throw Exception('Session expired. Please log in again.');
+    rethrow;
   }
-  return res;
 }
 
 String _normalizeBase(String url) {
@@ -208,6 +193,7 @@ Future<(String, String?)> refreshAccessToken(String refreshToken) async {
         body: jsonEncode({'refresh_token': refreshToken}),
       )
       .timeout(const Duration(seconds: 10));
+  if (res.statusCode == 401) throw SessionExpiredException();
   if (res.statusCode != 200) {
     throw Exception(
       'Token refresh failed with status ${res.statusCode}: ${res.body}',
@@ -328,25 +314,33 @@ Future<List<PersonalRecord>> getPersonalRecords() async {
 
 // ── Workouts ─────────────────────────────────────────────────────────────────
 
-Future<List<WorkoutSummary>> listWorkouts() async {
-  final res = await _handleUnauthorized(
-    () => http.get(_u('/workouts'), headers: _headers()),
-  );
-  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-  return (jsonDecode(res.body) as List)
-      .map((w) => WorkoutSummary.fromJson(w as Map<String, dynamic>))
-      .toList();
+Future<List<T>> _listAll<T>(
+  String path,
+  T Function(Map<String, dynamic>) fromJson,
+) async {
+  const pageSize = 500;
+  final all = <T>[];
+  while (true) {
+    final res = await _handleUnauthorized(
+      () => http.get(
+        _u('$path?limit=$pageSize&offset=${all.length}'),
+        headers: _headers(),
+      ),
+    );
+    if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+    final batch = (jsonDecode(res.body) as List)
+        .map((e) => fromJson(e as Map<String, dynamic>))
+        .toList();
+    all.addAll(batch);
+    if (batch.length < pageSize) return all;
+  }
 }
 
-Future<List<HyroxDay>> listHyroxDays() async {
-  final res = await _handleUnauthorized(
-    () => http.get(_u('/hyrox-days'), headers: _headers()),
-  );
-  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-  return (jsonDecode(res.body) as List)
-      .map((e) => HyroxDay.fromJson(e as Map<String, dynamic>))
-      .toList();
-}
+Future<List<WorkoutSummary>> listWorkouts() =>
+    _listAll('/workouts', WorkoutSummary.fromJson);
+
+Future<List<HyroxDay>> listHyroxDays() =>
+    _listAll('/hyrox-days', HyroxDay.fromJson);
 
 Future<void> upsertHyroxDay(String day) async {
   final encodedDay = Uri.encodeComponent(day);
@@ -1118,6 +1112,15 @@ Future<RunSummary> importGpx(List<int> bytes, String filename) async {
   return RunSummary.fromJson(jsonDecode(body) as Map<String, dynamic>);
 }
 
+/// The run's recorded track as a GPX file.
+Future<Uint8List> getRunGpx(int id) async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/runs/$id/gpx'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return res.bodyBytes;
+}
+
 Future<List<List<List<double>>>> fetchHeatmap() async {
   final res = await _handleUnauthorized(
     () => http.get(_u('/runs/heatmap'), headers: _headers()),
@@ -1161,7 +1164,10 @@ Future<void> markRunInvalid(int id, {required bool isInvalid}) async {
 
 Future<List<ExerciseHistoryPoint>> getExerciseHistory(int exerciseId) async {
   final res = await _handleUnauthorized(
-    () => http.get(_u('/exercises/$exerciseId/history'), headers: _headers()),
+    () => http.get(
+      _u('/exercises/$exerciseId/history?limit=500'),
+      headers: _headers(),
+    ),
   );
   if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
   return (jsonDecode(res.body) as List)
@@ -1191,6 +1197,57 @@ Future<List<DailyHealth>> listDailyHealth() async {
   return (jsonDecode(res.body) as List)
       .map((e) => DailyHealth.fromJson(e as Map<String, dynamic>))
       .toList();
+}
+
+Future<List<HealthLogEntry>> listHealthLog() async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/health/log'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return (jsonDecode(res.body) as List)
+      .map((e) => HealthLogEntry.fromJson(e as Map<String, dynamic>))
+      .toList();
+}
+
+Future<void> createHealthLogEntry({
+  required String kind,
+  required DateTime loggedAt,
+  String? note,
+  double? amount,
+  double? percent,
+}) async {
+  final res = await _handleUnauthorized(
+    () => http.post(
+      _u('/health/log'),
+      headers: _headers(),
+      body: jsonEncode({
+        'kind': kind,
+        'logged_at': loggedAt.toUtc().toIso8601String(),
+        'note': ?note,
+        'amount': ?amount,
+        'percent': ?percent,
+      }),
+    ),
+  );
+  if (res.statusCode != 201) throw Exception('HTTP ${res.statusCode}');
+}
+
+Future<void> updateHealthLogNote(int id, String note) async {
+  final res = await _handleUnauthorized(
+    () => http.patch(
+      _u('/health/log/$id'),
+      headers: _headers(),
+      body: jsonEncode({'note': note}),
+    ),
+  );
+  if (res.statusCode != 204) throw Exception('HTTP ${res.statusCode}');
+}
+
+Future<void> deleteHealthLogEntry(int id) async {
+  final res = await _handleUnauthorized(
+    () => http.delete(_u('/health/log/$id'), headers: _headers()),
+  );
+  if (res.statusCode != 204) throw Exception('HTTP ${res.statusCode}');
 }
 
 Future<List<BodyPicture>> listBodyPictures({String? from, String? to}) async {
@@ -1253,15 +1310,48 @@ Future<Map<String, dynamic>> getBleDebug() async {
   return jsonDecode(res.body) as Map<String, dynamic>;
 }
 
-/// Morning-glance data for the watch tab (sleep, HRV, HR, steps, stress).
+/// Morning-glance data for the watch tab (sleep, HRV, HR, steps).
 Future<Map<String, dynamic>> getMorning(String date) async {
+  final offset = DateTime.parse(date).timeZoneOffset.inSeconds;
   final res = await _handleUnauthorized(
-    () => http.get(_u('/health/morning?date=$date'), headers: _headers()),
+    () => http.get(
+      _u('/health/morning?date=$date&utc_offset_secs=$offset'),
+      headers: _headers(),
+    ),
   );
   if (res.statusCode != 200) {
     throw Exception('HTTP ${res.statusCode}');
   }
   return jsonDecode(res.body) as Map<String, dynamic>;
+}
+
+Future<WatchProfile> getProfile() async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/profile'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return WatchProfile.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+}
+
+Future<void> updateProfile(WatchProfile profile) async {
+  final res = await _handleUnauthorized(
+    () => http.put(
+      _u('/profile'),
+      headers: _headers(),
+      body: jsonEncode(profile.toJson()),
+    ),
+  );
+  if (res.statusCode != 204) throw Exception(res.body);
+}
+
+/// The watch address (when configured) and auth key, for the call alerts.
+Future<({String? mac, String authKey})> getCompanionConfig() async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/ble/companion-config'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception(res.body);
+  final body = jsonDecode(res.body) as Map<String, dynamic>;
+  return (mac: body['mac'] as String?, authKey: body['auth_key'] as String);
 }
 
 /// BLE sync history: what recent sync sessions imported, newest first.
@@ -1289,7 +1379,8 @@ Future<bool> mapsReady() async {
   return (jsonDecode(res.body) as Map<String, dynamic>)['ready'] as bool;
 }
 
-/// Queue a watch-map build for an uploaded GPX. Returns the job id to poll.
+/// Queue a build of the map tiles around a GPX route. Returns the job id to
+/// poll.
 Future<String> startMapJob(
   List<int> bytes,
   String filename, {
@@ -1297,16 +1388,47 @@ Future<String> startMapJob(
   double bufferKm = 1.0,
   double overlapDegrees = 0.002,
   bool refreshOsm = false,
+}) => _startMapJob(
+  (req) => req.files.add(
+    http.MultipartFile.fromBytes('file', bytes, filename: filename),
+  ),
+  style: style,
+  bufferKm: bufferKm,
+  overlapDegrees: overlapDegrees,
+  refreshOsm: refreshOsm,
+);
+
+/// Queue a build of the given map tiles. Returns the job id to poll.
+Future<String> startAreaMapJob(
+  Iterable<TileXY> tiles, {
+  required String style,
+  required double bufferKm,
+  required double overlapDegrees,
+  required bool refreshOsm,
+}) => _startMapJob(
+  (req) => req.fields['tiles'] = tiles.map((t) => '${t.$1}/${t.$2}').join(','),
+  style: style,
+  bufferKm: bufferKm,
+  overlapDegrees: overlapDegrees,
+  refreshOsm: refreshOsm,
+);
+
+Future<String> _startMapJob(
+  void Function(http.MultipartRequest req) addArea, {
+  required String style,
+  required double bufferKm,
+  required double overlapDegrees,
+  required bool refreshOsm,
 }) async {
   final token = _authToken;
   if (token == null) throw Exception('Not authenticated');
   final req = http.MultipartRequest('POST', _u('/maps/jobs'))
     ..headers['Authorization'] = 'Bearer $token'
-    ..files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename))
     ..fields['style'] = style
     ..fields['buffer_km'] = bufferKm.toString()
     ..fields['overlap_degrees'] = overlapDegrees.toString()
     ..fields['refresh_osm'] = refreshOsm ? 'true' : 'false';
+  addArea(req);
   final streamed = await req.send();
   final body = await streamed.stream.bytesToString();
   if (streamed.statusCode != 200) {
@@ -1316,19 +1438,19 @@ Future<String> startMapJob(
 }
 
 /// Status of a map-build job: `status` (queued/running/done/error), `logs`,
-/// `error` and `ready`.
-Future<Map<String, dynamic>> getMapJob(String jobId) async {
+/// `error` and `ready`. Null when the server no longer knows the job.
+Future<Map<String, dynamic>?> getMapJob(String jobId) async {
   final res = await _handleUnauthorized(
     () => http.get(_u('/maps/jobs/$jobId'), headers: _headers()),
   );
+  if (res.statusCode == 404) return null;
   if (res.statusCode != 200) {
     throw Exception('HTTP ${res.statusCode}');
   }
   return jsonDecode(res.body) as Map<String, dynamic>;
 }
 
-/// Download the finished `11.zip` of a map-build job. Single-use on the
-/// server: the job is consumed by this call.
+/// Download the finished `11.zip` of a map-build job.
 Future<Uint8List> downloadMapZip(String jobId) async {
   final token = _authToken;
   if (token == null) throw Exception('Not authenticated');

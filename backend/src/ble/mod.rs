@@ -16,4 +16,5 @@ pub mod parsers;
 pub mod protocol;
 pub mod recorder;
 pub mod store;
+pub mod user_info;
 pub mod workout;

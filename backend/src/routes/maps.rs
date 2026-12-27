@@ -8,6 +8,7 @@ use axum::response::Response;
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
+use crate::maps::geometry;
 use crate::maps::jobs::{DownloadError, JobSnapshot, MapJobParams};
 use crate::maps::{DEFAULT_STYLE, STYLES};
 use crate::models::AppState;
@@ -22,9 +23,17 @@ pub struct JobIdResponse {
     job_id: String,
 }
 
+/// A larger area would not reach the watch within one held connection.
+const MAX_AREA_TILES: usize = 100;
+
+enum JobArea {
+    Gpx(Vec<u8>),
+    Tiles(String),
+}
+
 /// Multipart form fields of `POST /maps/jobs`.
 struct JobForm {
-    gpx_bytes: Vec<u8>,
+    area: JobArea,
     style: String,
     buffer_km: f64,
     overlap_degrees: f64,
@@ -48,12 +57,13 @@ pub async fn ready(State(state): State<AppState>) -> Json<ReadyResponse> {
     })
 }
 
-/// `POST /maps/jobs` — queue a tile build for an uploaded GPX.
+/// `POST /maps/jobs` — queue a build of the tiles around an uploaded GPX
+/// (`file`) or of the listed ones (`tiles`: `x/y,x/y,…` at zoom 11).
 ///
 /// # Errors
 /// `BAD_REQUEST` when the server is not configured for map builds, a field
 /// is malformed, or the style is unknown; `UNPROCESSABLE_ENTITY` when the
-/// GPX cannot be parsed or produces no tiles.
+/// GPX or tile list cannot be parsed, or covers no or too many tiles.
 pub async fn create_job(
     State(state): State<AppState>,
     multipart: Multipart,
@@ -63,12 +73,8 @@ pub async fn create_job(
     };
 
     let form = read_job_form(multipart).await?;
-    // Parse and compute tiles up front so bad GPX input fails fast with 422
-    // instead of failing inside the background job.
-    let points = crate::maps::geometry::gpx_points(&form.gpx_bytes)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-    crate::maps::geometry::required_tiles_and_bounds(&points, form.buffer_km, form.overlap_degrees)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let tiles =
+        requested_tiles(&form).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
 
     if !jar.exists() {
         return Err(bad_request(format!(
@@ -78,11 +84,9 @@ pub async fn create_job(
     }
 
     let job_id = uuid::Uuid::new_v4().to_string();
-    let temp_dir = std::env::temp_dir().join(format!("mont-maps-{job_id}"));
+    crate::maps::jobs::remove_old_temp_dirs(&std::env::temp_dir());
+    let temp_dir = crate::maps::jobs::temp_dir_for(&job_id);
     tokio::fs::create_dir_all(&temp_dir)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tokio::fs::write(temp_dir.join("upload.gpx"), &form.gpx_bytes)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -91,6 +95,7 @@ pub async fn create_job(
         state,
         job_id.clone(),
         temp_dir,
+        tiles,
         MapJobParams {
             style: form.style,
             buffer_km: form.buffer_km,
@@ -101,8 +106,28 @@ pub async fn create_job(
     Ok((StatusCode::OK, Json(JobIdResponse { job_id })))
 }
 
+fn requested_tiles(form: &JobForm) -> anyhow::Result<Vec<(u32, u32)>> {
+    match &form.area {
+        JobArea::Gpx(bytes) => {
+            let points = geometry::gpx_points(bytes)?;
+            let (tiles, _) =
+                geometry::required_tiles_and_bounds(&points, form.buffer_km, form.overlap_degrees)?;
+            Ok(tiles)
+        }
+        JobArea::Tiles(list) => {
+            let tiles = geometry::parse_tile_list(list)?;
+            anyhow::ensure!(
+                tiles.len() <= MAX_AREA_TILES,
+                "Too many tiles: {} (at most {MAX_AREA_TILES})",
+                tiles.len()
+            );
+            Ok(tiles)
+        }
+    }
+}
+
 async fn read_job_form(mut multipart: Multipart) -> AppResult<JobForm> {
-    let mut gpx_bytes: Option<Vec<u8>> = None;
+    let mut area: Option<JobArea> = None;
     let mut style = DEFAULT_STYLE.to_string();
     let mut buffer_km = 1.0_f64;
     let mut overlap_degrees = 0.002_f64;
@@ -115,14 +140,15 @@ async fn read_job_form(mut multipart: Multipart) -> AppResult<JobForm> {
     {
         match field.name() {
             Some("file") => {
-                gpx_bytes = Some(
+                area = Some(JobArea::Gpx(
                     field
                         .bytes()
                         .await
                         .map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?
                         .to_vec(),
-                );
+                ));
             }
+            Some("tiles") => area = Some(JobArea::Tiles(text_field(field).await?)),
             Some("style") => style = text_field(field).await?,
             Some("buffer_km") => buffer_km = number_field(field, "buffer_km").await?,
             Some("overlap_degrees") => {
@@ -147,11 +173,11 @@ async fn read_job_form(mut multipart: Multipart) -> AppResult<JobForm> {
     if overlap_degrees < 0.0 {
         return Err(bad_request("overlap_degrees must be >= 0"));
     }
-    let Some(gpx_bytes) = gpx_bytes else {
-        return Err(bad_request("Missing `file` field"));
+    let Some(area) = area else {
+        return Err(bad_request("Missing `file` or `tiles` field"));
     };
     Ok(JobForm {
-        gpx_bytes,
+        area,
         style,
         buffer_km,
         overlap_degrees,
@@ -192,7 +218,7 @@ pub async fn job_status(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Unknown job id".to_string()).into())
 }
 
-/// `GET /maps/jobs/{id}/download` — the finished ZIP; single-use.
+/// `GET /maps/jobs/{id}/download` — the finished ZIP.
 ///
 /// # Errors
 /// `NOT_FOUND` when unknown, `CONFLICT` while running or after a failure.
@@ -200,25 +226,21 @@ pub async fn job_download(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> AppResult<Response> {
-    let (zip_path, temp_dir) = state
-        .maps_jobs
-        .take_download(&job_id)
-        .map_err(|e| -> AppError {
-            match e {
-                DownloadError::UnknownJob => {
-                    (StatusCode::NOT_FOUND, "Unknown job id".to_string()).into()
-                }
-                DownloadError::NotFinished => {
-                    (StatusCode::CONFLICT, "Job is not finished yet".to_string()).into()
-                }
-                DownloadError::Failed(detail) => (StatusCode::CONFLICT, detail).into(),
+    let zip_path = state.maps_jobs.zip_path(&job_id).map_err(|e| -> AppError {
+        match e {
+            DownloadError::UnknownJob => {
+                (StatusCode::NOT_FOUND, "Unknown job id".to_string()).into()
             }
-        })?;
+            DownloadError::NotFinished => {
+                (StatusCode::CONFLICT, "Job is not finished yet".to_string()).into()
+            }
+            DownloadError::Failed(detail) => (StatusCode::CONFLICT, detail).into(),
+        }
+    })?;
 
     let bytes = tokio::fs::read(&zip_path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
     Response::builder()
         .status(StatusCode::OK)

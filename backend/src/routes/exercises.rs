@@ -356,7 +356,8 @@ pub async fn exercise_history(
     }
 
     let points = sqlx::query_as::<_, ExerciseHistoryPoint>(
-        r"SELECT
+        r"SELECT * FROM (SELECT
+              w.id                            AS workout_id,
               w.started_at                    AS workout_date,
               MAX(s.weight_kg)                AS max_weight_kg,
               (SELECT s2.reps
@@ -371,8 +372,9 @@ pub async fn exercise_history(
           JOIN workouts w ON w.id = s.workout_id
           WHERE s.exercise_id = ?
           GROUP BY w.id
-          ORDER BY w.started_at ASC
-          LIMIT ? OFFSET ?",
+          ORDER BY w.started_at DESC, w.id DESC
+          LIMIT ? OFFSET ?)
+          ORDER BY workout_date ASC, workout_id ASC",
     )
     .bind(id)
     .bind(id)

@@ -1,11 +1,11 @@
 use axum::{
     Json,
     extract::{Multipart, Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{error::AppResult, models::AppState, pagination::Pagination};
+use crate::{ble::store, error::AppResult, models::AppState, pagination::Pagination};
 
 // ── DB / response types ───────────────────────────────────────────────────────
 
@@ -283,6 +283,10 @@ fn parse_gpx(data: &[u8]) -> anyhow::Result<ParsedRun> {
     anyhow::ensure!(!points.is_empty(), "GPX contains no track points");
 
     let (started_at, duration_s) = compute_timing(&points);
+    anyhow::ensure!(
+        !started_at.is_empty() && duration_s > 0,
+        "GPX has no timestamps: it is a planned route, not a recorded run"
+    );
     let distance_m: f64 = points
         .windows(2)
         .map(|w| haversine_m(w[0].lat, w[0].lon, w[1].lat, w[1].lon))
@@ -489,6 +493,67 @@ pub async fn get_run(
     }))
 }
 
+fn build_gpx(started_at: &str, route: &[RoutePoint]) -> String {
+    use std::fmt::Write as _;
+    let start = parse_timestamp(started_at).ok();
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <gpx version=\"1.1\" creator=\"mont\" xmlns=\"http://www.topografix.com/GPX/1/1\" \
+         xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n\
+         <trk><type>running</type><trkseg>\n",
+    );
+    for p in route {
+        let _ = write!(out, "<trkpt lat=\"{}\" lon=\"{}\">", p.lat, p.lon);
+        if let Some(ele) = p.ele {
+            let _ = write!(out, "<ele>{ele}</ele>");
+        }
+        if let (Some(start), Some(t)) = (start, p.t) {
+            let _ = write!(out, "<time>{}</time>", store::rfc3339_utc(start + t));
+        }
+        if p.hr.is_some() || p.cad.is_some() {
+            out.push_str("<extensions><gpxtpx:TrackPointExtension>");
+            if let Some(hr) = p.hr {
+                let _ = write!(out, "<gpxtpx:hr>{hr}</gpxtpx:hr>");
+            }
+            if let Some(cad) = p.cad {
+                let _ = write!(out, "<gpxtpx:cad>{cad}</gpxtpx:cad>");
+            }
+            out.push_str("</gpxtpx:TrackPointExtension></extensions>");
+        }
+        out.push_str("</trkpt>\n");
+    }
+    out.push_str("</trkseg></trk>\n</gpx>\n");
+    out
+}
+
+/// `GET /runs/{id}/gpx` — the run's recorded track.
+///
+/// # Errors
+/// `NOT_FOUND` when the run doesn't exist or has no GPS track.
+pub async fn export_gpx(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<([(header::HeaderName, &'static str); 1], String)> {
+    let (started_at, route_json): (String, String) =
+        sqlx::query_as("SELECT started_at, route_json FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?;
+    let route: Vec<RoutePoint> = serde_json::from_str(&route_json).map_err(anyhow::Error::from)?;
+    if route.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "This run has no GPS track".to_string(),
+        )
+            .into());
+    }
+    Ok((
+        [(header::CONTENT_TYPE, "application/gpx+xml")],
+        build_gpx(&started_at, &route),
+    ))
+}
+
 /// Deletes a run and blocks its source file from future imports.
 ///
 /// # Errors
@@ -581,8 +646,10 @@ fn active_duration_ms(markers: &[(i64, u8)], first_ts_ms: i64, wall_end_ms: i64)
 
 #[derive(Serialize)]
 pub struct ParsedRawDetailsRun {
-    /// Workout start from the TIMESTAMP TLV ("local-as-UTC" seconds).
-    pub start_epoch: Option<i64>,
+    /// Last checkpoint (unix seconds): when the workout ended.
+    pub end_epoch: Option<i64>,
+    /// When the workout began (unix seconds), before the GPS fix.
+    pub first_epoch: Option<i64>,
     /// Active (paused-excluded) seconds — the watch timer's own duration.
     pub duration_s: i64,
     pub distance_m: f64,
@@ -610,13 +677,31 @@ pub struct ParsedTreadmillRun {
     pub start_epoch: i64,
     /// Active (paused-excluded) seconds — the watch timer's own duration.
     pub duration_s: i64,
-    /// Wall-clock span start→end including pauses (the details record covers
-    /// this; the fetch pointer must advance past it).
+    /// Wall-clock span start→end including pauses.
     pub wall_span_s: i64,
     pub distance_m: f64,
     pub avg_hr: Option<i64>,
     pub max_hr: Option<i64>,
     pub avg_cadence: Option<i64>,
+}
+
+/// First and last checkpoint (unix seconds) in a raw-details payload, whatever
+/// the sport: enough to step past a workout no parser understands.
+#[must_use]
+pub fn details_span(data: &[u8]) -> Option<(i64, i64)> {
+    let mut idx = 0usize;
+    let mut span: Option<(i64, i64)> = None;
+    while let Some(&[type_code, len]) = data.get(idx..idx + 2) {
+        let body = data.get(idx + 2..idx + 2 + usize::from(len))?;
+        if type_code == 1
+            && let Some(raw) = body.get(4..12)
+        {
+            let ts = i64::from_le_bytes(raw.try_into().ok()?).div_euclid(1000);
+            span = Some(span.map_or((ts, ts), |(first, last)| (first.min(ts), last.max(ts))));
+        }
+        idx += 2 + usize::from(len);
+    }
+    span.filter(|(first, _)| *first > 0)
 }
 
 /// Decode a GPS-less (treadmill) raw-details payload.
@@ -829,6 +914,7 @@ pub fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> 
     let mut idx = 0usize;
 
     let mut timestamp_ms = 0i64;
+    let mut first_ts_ms: Option<i64> = None;
     let mut offset_ms = 0i64;
     let mut longitude = 0i64;
     let mut latitude = 0i64;
@@ -857,6 +943,7 @@ pub fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> 
                     slice[11],
                 ]);
                 timestamp_ms = ts;
+                first_ts_ms.get_or_insert(ts);
                 offset_ms = 0;
             }
             (2, 20) => {
@@ -962,7 +1049,8 @@ pub fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> 
 
     let t0 = points.first().map_or(0, |p| p.at_ms);
     let wall_end_ms = max_abs_ms.max(t0);
-    let duration_s = active_duration_ms(&markers, t0, wall_end_ms) / 1000;
+    let began_ms = first_ts_ms.map_or(t0, |first| first.min(t0));
+    let duration_s = active_duration_ms(&markers, began_ms, wall_end_ms) / 1000;
     let route = points
         .into_iter()
         .map(|p| RoutePoint {
@@ -989,7 +1077,8 @@ pub fn parse_zeppos_raw_details_bin(data: &[u8]) -> Option<ParsedRawDetailsRun> 
     };
 
     Some(ParsedRawDetailsRun {
-        start_epoch: (timestamp_ms > 0).then(|| timestamp_ms.div_euclid(1000)),
+        end_epoch: (timestamp_ms > 0).then(|| timestamp_ms.div_euclid(1000)),
+        first_epoch: (began_ms > 0).then(|| began_ms.div_euclid(1000)),
         duration_s,
         avg_cadence,
         avg_stride_m,
@@ -1064,7 +1153,8 @@ pub async fn personal_records(
     }
 
     let runs = sqlx::query_as::<_, RunRow>(
-        "SELECT id, started_at, duration_s, distance_m FROM runs WHERE is_invalid = 0 ORDER BY started_at",
+        "SELECT id, started_at, duration_s, distance_m FROM runs \
+         WHERE is_invalid = 0 AND duration_s > 0 ORDER BY started_at",
     )
     .fetch_all(&state.pool)
     .await?;

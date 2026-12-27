@@ -611,17 +611,6 @@ async fn ble_relay_fetches_and_stores_health_data() {
     )
     .await;
 
-    // stress (0x13): no data
-    run_fetch_type(
-        &mut ws,
-        0x13,
-        start_response_payload(0, rest_epoch),
-        None,
-        &mut handle,
-        0x09,
-    )
-    .await;
-
     // activity (0x01): 3 one-minute samples today
     let act_start: i32 = (chrono::Utc::now().timestamp() - 3600) as i32; // one hour ago
     let mut act_payload = Vec::new();
@@ -667,7 +656,7 @@ async fn ble_relay_fetches_and_stores_health_data() {
         start_response_payload(0, act_start),
         None,
         &mut handle,
-        0x01,
+        0x09,
     )
     .await;
 
@@ -774,8 +763,8 @@ async fn ble_relay_fetches_and_stores_health_data() {
             .fetch_one(&app.pool)
             .await
             .unwrap();
-    // resting, HRV, activity, stress + summaries + sleep-session pointers
-    assert_eq!(synced_types, 6);
+    // resting, HRV, activity + summaries + sleep-session pointers
+    assert_eq!(synced_types, 5);
 
     // ── sync log: written when the session finishes ──
     ws.close(None).await.unwrap();
@@ -792,7 +781,7 @@ async fn ble_relay_fetches_and_stores_health_data() {
             break;
         }
     } // only real imports are logged: resting HR, HRV, activity, sleep
-    // (no-data and stress/summary no-data rounds are skipped)
+    // (no-data and summary no-data rounds are skipped)
     let kinds: Vec<&str> = log.iter().map(|(k, ..)| k.as_str()).collect();
     assert_eq!(
         kinds,
@@ -1011,7 +1000,7 @@ async fn ble_relay_imports_workout_with_route() {
     let _service_list = recv_chunked_write(&mut ws).await;
 
     let mut handle = 20u8;
-    for type_byte in [0x3au8, 0x3d, 0x49, 0x13, 0x01, 0x48] {
+    for type_byte in [0x3au8, 0x3d, 0x49, 0x01, 0x48] {
         let (ep, payload) = recv_chunked_write(&mut ws).await;
         assert_eq!((ep, payload[0], payload[1]), (0x004b, 0x01, type_byte));
         handle += 1;
@@ -1055,6 +1044,8 @@ async fn ble_relay_imports_workout_with_route() {
     details.extend_from_slice(&30i16.to_le_bytes());
     details.extend_from_slice(&30i16.to_le_bytes());
     details.extend_from_slice(&2u16.to_le_bytes());
+    // running cadence (170 steps/min) and stride (100 cm)
+    details.extend_from_slice(&[5u8, 8, 0, 0, 170, 0, 100, 0, 0, 0]);
     handle += 1;
     send_chunked_notify(
         &mut ws,
@@ -1101,7 +1092,7 @@ async fn ble_relay_imports_workout_with_route() {
     )
     .await;
     let (_ep, payload) = recv_chunked_write(&mut ws).await;
-    assert_eq!(payload, vec![0x03, 0x01]);
+    assert_eq!(payload, vec![0x03, 0x09]);
     handle += 1;
     send_chunked_notify(&mut ws, 0x004b, &[0x10, 0x03, 0x01], handle).await;
 
@@ -1180,7 +1171,12 @@ async fn ble_relay_full_connect_init_before_fetch() {
     .expect("ws connect");
 
     // connect flow (same as the phase-2 test, condensed)
-    send_evt(&mut ws, json!({"t":"evt","k":"hello"})).await;
+    let offset_secs = 5 * 3600 + 45 * 60;
+    send_evt(
+        &mut ws,
+        json!({"t":"evt","k":"hello","utc_offset_secs":offset_secs}),
+    )
+    .await;
     let _scan = recv_cmd(&mut ws).await;
     send_evt(
         &mut ws,
@@ -1228,7 +1224,17 @@ async fn ble_relay_full_connect_init_before_fetch() {
     let time_write = recv_write(&mut ws, "00002a2b-").await;
     assert_eq!(time_write.len(), 10);
     let year = u16::from_le_bytes([time_write[0], time_write[1]]);
-    assert!(year >= 2026, "year should be current, got {year}");
+    let field = |i: usize| u32::from(time_write[i]);
+    let written = chrono::NaiveDate::from_ymd_opt(i32::from(year), field(2), field(3))
+        .and_then(|d| d.and_hms_opt(field(4), field(5), field(6)))
+        .expect("valid time")
+        .and_utc()
+        .timestamp();
+    let phone_time = chrono::Utc::now().timestamp() + offset_secs;
+    assert!(
+        (phone_time - written).abs() < 30,
+        "watch clock {written}, phone {phone_time}"
+    );
 
     // ── app-level init: MTU request (0x0015) then battery (0x0029) ──
     let (ep, payload) = recv_chunked_write(&mut ws).await;
@@ -1309,6 +1315,7 @@ async fn ble_relay_full_connect_init_before_fetch() {
     assert_eq!(ep, 0x004b);
     assert_eq!(payload[0], 0x01);
     assert_eq!(payload[1], 0x3a);
+    assert_eq!(payload[9], 23, "timezone in quarter-hours");
     handle += 1;
     send_chunked_notify(
         &mut ws,
@@ -1393,4 +1400,30 @@ async fn ble_relay_full_connect_init_before_fetch() {
         ended.is_ok() || matches!(ended, Ok(false)),
         "session should end after settle"
     );
+}
+
+#[tokio::test]
+async fn companion_config_needs_login_and_an_auth_key() {
+    let app = common::TestApp::spawn_custom(|c| {
+        c.ble_enabled = true;
+        c.ble_auth_key = Some("0x000102030405060708090A0B0C0D0E0F".to_string());
+        c.ble_watch_mac = Some("AA:BB:CC:DD:EE:FF".to_string());
+    })
+    .await;
+    let body: serde_json::Value = app.get("/ble/companion-config").await.json().await.unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "auth_key": "000102030405060708090a0b0c0d0e0f",
+        })
+    );
+    let anonymous = reqwest::get(format!("{}/ble/companion-config", app.base_url))
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let without_key = common::TestApp::spawn_custom(|c| c.ble_enabled = true).await;
+    let response = without_key.get("/ble/companion-config").await;
+    assert_eq!(response.status(), 404);
 }

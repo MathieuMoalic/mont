@@ -1,10 +1,12 @@
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -68,24 +70,35 @@ impl Default for RateLimitState {
     }
 }
 
+/// The address the rate limit counts against.
+///
+/// Forwarding headers are only believed from a reverse proxy on this machine,
+/// and only the last `X-Forwarded-For` entry: that one was added by the proxy,
+/// everything before it is whatever the client sent.
 fn get_client_ip(request: &Request<Body>) -> String {
-    // Check X-Forwarded-For header first (for reverse proxy setups)
-    if let Some(forwarded) = request.headers().get("x-forwarded-for")
-        && let Ok(value) = forwarded.to_str()
-        && let Some(ip) = value.split(',').next()
-    {
-        return ip.trim().to_string();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_canonical());
+    if let Some(ip) = peer.filter(|ip| !ip.is_loopback()) {
+        return ip.to_string();
     }
-
-    // Check X-Real-IP header
-    if let Some(real_ip) = request.headers().get("x-real-ip")
-        && let Ok(value) = real_ip.to_str()
-    {
-        return value.trim().to_string();
-    }
-
-    // Fallback to a default key (all requests share the same limit)
-    "unknown".to_string()
+    let header = |name: &str| {
+        request
+            .headers()
+            .get_all(name)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    header("x-forwarded-for")
+        .or_else(|| header("x-real-ip"))
+        .or_else(|| peer.map(|ip| ip.to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 pub async fn rate_limit_middleware(
@@ -112,4 +125,25 @@ pub async fn rate_limit_middleware(
     }
 
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_proxy_on_this_machine_is_believed() {
+        let ip = |peer: &str| {
+            let mut request = Request::builder()
+                .header("x-forwarded-for", "10.0.0.1, 203.0.113.7")
+                .body(Body::empty())
+                .expect("request");
+            let peer: SocketAddr = peer.parse().expect("address");
+            request.extensions_mut().insert(ConnectInfo(peer));
+            get_client_ip(&request)
+        };
+        assert_eq!(ip("127.0.0.1:1234"), "203.0.113.7");
+        assert_eq!(ip("[::ffff:127.0.0.1]:1234"), "203.0.113.7");
+        assert_eq!(ip("192.168.1.20:1234"), "192.168.1.20");
+    }
 }

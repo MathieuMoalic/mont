@@ -5,6 +5,7 @@ import '../models.dart';
 import '../theme.dart';
 import 'exercise_picker_screen.dart';
 import 'exercise_history_screen.dart';
+import 'set_input_dialog.dart';
 
 class ActiveWorkoutScreen extends StatefulWidget {
   final int workoutId;
@@ -85,11 +86,13 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
     }
     if (!mounted) return;
 
-    final result = await _showAddSetDialog(
-      exercise.name,
-      setNum,
-      defaultReps: defaultReps,
-      defaultWeight: defaultWeight,
+    final result = await showSetInputDialog(
+      context,
+      title: exercise.name,
+      setNumber: setNum,
+      reps: defaultReps,
+      weightKg: defaultWeight,
+      saveLabel: 'Log Set',
     );
     if (result == null || !mounted) return;
 
@@ -135,10 +138,13 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
 
   Future<void> _editSet(WorkoutSet set) async {
     if (!mounted) return;
-    final result = await _showEditSetDialog(
-      set.setNumber,
-      set.weightKg,
-      set.reps,
+    final result = await showSetInputDialog(
+      context,
+      title: 'Edit Set',
+      setNumber: set.setNumber,
+      reps: set.reps,
+      weightKg: set.weightKg,
+      saveLabel: 'Save',
     );
     if (result == null || !mounted) return;
 
@@ -157,166 +163,6 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
         ).showSnackBar(SnackBar(content: Text(e.toString())));
       }
     }
-  }
-
-  Future<(int, double)?> _showEditSetDialog(
-    int setNum,
-    double defaultWeight,
-    int defaultReps,
-  ) {
-    String _fmt(double v) =>
-        v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
-    final repsCtrl = TextEditingController(text: defaultReps.toString());
-    final weightCtrl = TextEditingController(text: _fmt(defaultWeight));
-
-    void bump(TextEditingController ctrl, double delta) {
-      final v = (double.tryParse(ctrl.text) ?? 0) + delta;
-      final clamped = v.clamp(0.0, 9999.0);
-      ctrl.text = clamped % 1 == 0
-          ? clamped.toInt().toString()
-          : clamped.toStringAsFixed(1);
-      ctrl.selection = TextSelection.collapsed(offset: ctrl.text.length);
-    }
-
-    return showDialog<(int, double)>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit Set'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Set $setNum', style: Theme.of(ctx).textTheme.titleSmall),
-            const SizedBox(height: 16),
-            _counterRow(
-              'Weight (kg)',
-              weightCtrl,
-              onDec: () => bump(weightCtrl, -1),
-              onInc: () => bump(weightCtrl, 1),
-              decimal: true,
-            ),
-            const SizedBox(height: 8),
-            _counterRow(
-              'Reps',
-              repsCtrl,
-              onDec: () => bump(repsCtrl, -1),
-              onInc: () => bump(repsCtrl, 1),
-              decimal: false,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final reps = (int.tryParse(repsCtrl.text) ?? 1).clamp(1, 9999);
-              final weight = (double.tryParse(weightCtrl.text) ?? 0).clamp(
-                0.0,
-                9999.0,
-              );
-              Navigator.pop(ctx, (reps, weight));
-            },
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<(int, double)?> _showAddSetDialog(
-    String exerciseName,
-    int setNum, {
-    int defaultReps = 8,
-    double defaultWeight = 0,
-  }) {
-    String _fmt(double v) =>
-        v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
-    final repsCtrl = TextEditingController(text: defaultReps.toString());
-    final weightCtrl = TextEditingController(text: _fmt(defaultWeight));
-
-    void bump(TextEditingController ctrl, double delta) {
-      final v = (double.tryParse(ctrl.text) ?? 0) + delta;
-      final clamped = v.clamp(0.0, 9999.0);
-      ctrl.text = clamped % 1 == 0
-          ? clamped.toInt().toString()
-          : clamped.toStringAsFixed(1);
-      ctrl.selection = TextSelection.collapsed(offset: ctrl.text.length);
-    }
-
-    return showDialog<(int, double)>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(exerciseName),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Set $setNum', style: Theme.of(ctx).textTheme.titleSmall),
-            const SizedBox(height: 16),
-            _counterRow(
-              'Weight (kg)',
-              weightCtrl,
-              onDec: () => bump(weightCtrl, -1),
-              onInc: () => bump(weightCtrl, 1),
-              decimal: true,
-            ),
-            const SizedBox(height: 8),
-            _counterRow(
-              'Reps',
-              repsCtrl,
-              onDec: () => bump(repsCtrl, -1),
-              onInc: () => bump(repsCtrl, 1),
-              decimal: false,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final reps = (int.tryParse(repsCtrl.text) ?? 1).clamp(1, 9999);
-              final weight = (double.tryParse(weightCtrl.text) ?? 0).clamp(
-                0.0,
-                9999.0,
-              );
-              Navigator.pop(ctx, (reps, weight));
-            },
-            child: const Text('Log Set'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _counterRow(
-    String label,
-    TextEditingController ctrl, {
-    required VoidCallback onDec,
-    required VoidCallback onInc,
-    required bool decimal,
-  }) {
-    return Row(
-      children: [
-        Expanded(child: Text(label)),
-        IconButton(icon: const Icon(Icons.remove), onPressed: onDec),
-        SizedBox(
-          width: 72,
-          child: TextField(
-            controller: ctrl,
-            keyboardType: TextInputType.numberWithOptions(decimal: decimal),
-            textAlign: TextAlign.center,
-            decoration: const InputDecoration(isDense: true),
-          ),
-        ),
-        IconButton(icon: const Icon(Icons.add), onPressed: onInc),
-      ],
-    );
   }
 
   Future<void> _deleteSet(int setId) async {

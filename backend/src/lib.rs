@@ -19,6 +19,7 @@ pub mod map_styles;
 pub mod maps;
 pub mod models;
 pub mod pagination;
+pub mod profile;
 pub mod rate_limit;
 pub mod routes;
 pub mod weather;

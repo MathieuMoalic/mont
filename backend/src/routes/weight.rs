@@ -27,13 +27,32 @@ pub async fn list_weight(
     Query(pagination): Query<Pagination>,
 ) -> AppResult<Json<Vec<WeightEntry>>> {
     let entries = sqlx::query_as::<_, WeightEntry>(
-        "SELECT id, measured_at, weight_kg FROM weight_entries ORDER BY measured_at ASC LIMIT ? OFFSET ?",
+        "SELECT id, measured_at, weight_kg FROM weight_entries ORDER BY julianday(measured_at) ASC, id ASC LIMIT ? OFFSET ?",
     )
     .bind(pagination.limit)
     .bind(pagination.offset)
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(entries))
+}
+
+/// The app parses `measured_at` on every load, so one malformed value would
+/// break every screen that lists weights.
+fn check_measured_at(measured_at: Option<&str>) -> Result<(), (StatusCode, String)> {
+    let valid = measured_at.is_none_or(|ts| {
+        chrono::DateTime::parse_from_rfc3339(ts).is_ok()
+            || ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f"]
+                .iter()
+                .any(|format| chrono::NaiveDateTime::parse_from_str(ts, format).is_ok())
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "measured_at must look like 2026-01-31T12:00:00Z".to_string(),
+        ))
+    }
 }
 
 /// # Errors
@@ -49,6 +68,7 @@ pub async fn create_weight_entry(
         )
             .into());
     }
+    check_measured_at(body.measured_at.as_deref())?;
     let entry = if let Some(ts) = body.measured_at {
         sqlx::query_as::<_, WeightEntry>(
             "INSERT INTO weight_entries (weight_kg, measured_at) VALUES (?, ?) \
@@ -92,6 +112,7 @@ pub async fn update_weight_entry(
         )
             .into());
     }
+    check_measured_at(body.measured_at.as_deref())?;
     let entry = sqlx::query_as::<_, WeightEntry>(
         "UPDATE weight_entries SET \
          weight_kg = COALESCE(?, weight_kg), \

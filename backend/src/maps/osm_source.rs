@@ -127,15 +127,15 @@ fn intersects(a: &Geom, b: &Geom) -> bool {
 /// ±180 with the antimeridian patch from the Python implementation).
 ///
 /// # Errors
-/// See [`geometry::required_tiles_and_bounds`].
+/// `tiles` is empty.
 pub fn required_osm_geometry(
-    points: &[(f64, f64)],
+    tiles: &[(u32, u32)],
     buffer_km: f64,
     overlap_degrees: f64,
 ) -> anyhow::Result<RequiredArea> {
-    let (tiles, bounds) = geometry::required_tiles_and_bounds(points, buffer_km, overlap_degrees)?;
+    let bounds = geometry::extract_bounds_for_tiles(tiles, buffer_km, overlap_degrees)?;
     let mut polys = Vec::with_capacity(tiles.len());
-    for &(x, y) in &tiles {
+    for &(x, y) in tiles {
         let tb = geometry::tile_bounds(x, y, ZOOM);
         let mut b = geometry::tile_extract_bounds(x, y, overlap_degrees, ZOOM, buffer_km);
         // tile_extract_bounds clamps at ±180; relax those to exactly ±180 so
@@ -149,7 +149,7 @@ pub fn required_osm_geometry(
         polys.push(rect_polygon(b));
     }
     Ok(RequiredArea {
-        tiles,
+        tiles: tiles.to_vec(),
         bounds,
         geometry: union_fold(polys),
     })
@@ -426,14 +426,14 @@ impl GeofabrikResolver {
     pub async fn resolve(
         &self,
         http: &reqwest::Client,
-        points: &[(f64, f64)],
+        tiles: &[(u32, u32)],
         options: &ResolveOptions,
         work_dir: &Path,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> anyhow::Result<OsmResolution> {
-        let required = required_osm_geometry(points, options.buffer_km, options.overlap_degrees)?;
+        let required = required_osm_geometry(tiles, options.buffer_km, options.overlap_degrees)?;
         progress(&format!(
-            "GPX requires {} zoom-11 tiles",
+            "OSM data needed for {} zoom-11 tiles",
             required.tiles.len()
         ));
         progress(&format!(
@@ -750,7 +750,7 @@ async fn validate_pbf_file(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn is_stale(path: &Path, ttl: Duration) -> bool {
+pub(super) async fn is_stale(path: &Path, ttl: Duration) -> bool {
     let Ok(meta) = tokio::fs::metadata(path).await else {
         return true;
     };
@@ -1079,8 +1079,8 @@ mod tests {
 
     #[test]
     fn required_osm_geometry_builds_nonempty_union() {
-        let points = vec![(52.20, 20.90), (52.25, 21.00)];
-        let area = required_osm_geometry(&points, 1.0, 0.002).expect("geometry");
+        let area =
+            required_osm_geometry(&[(1142, 673), (1143, 673)], 1.0, 0.002).expect("geometry");
         assert!(!area.tiles.is_empty());
         assert!(area_of(&area.geometry) > 0.0);
     }

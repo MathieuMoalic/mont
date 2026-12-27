@@ -37,6 +37,24 @@ pub fn extract_style(name: &str, dest: &Path) -> anyhow::Result<Option<PathBuf>>
     Ok(Some(dest.join(name)))
 }
 
+/// Checksum of the named style's files, to tell its versions apart.
+#[must_use]
+pub fn style_checksum(name: &str) -> u32 {
+    let prefix = format!("{name}/");
+    let mut paths: Vec<_> = MapStyles::iter()
+        .filter(|p| p.starts_with(&prefix))
+        .collect();
+    paths.sort();
+    let mut hasher = crc32fast::Hasher::new();
+    for path in paths {
+        hasher.update(path.as_bytes());
+        if let Some(file) = MapStyles::get(&path) {
+            hasher.update(&file.data);
+        }
+    }
+    hasher.finalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,5 @@
 use clap::{ArgAction, Parser, Subcommand};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Parser, Debug)]
 #[command(name = "mont", version, about = "HTTP API server for Mont")]
@@ -15,6 +15,28 @@ pub struct Cli {
 pub enum Commands {
     /// Generate an Argon2 password hash for authentication
     HashPassword,
+}
+
+/// How long a sync waits for each kind of reply from the watch.
+#[derive(Debug, Clone, Copy)]
+pub struct BleTimeouts {
+    pub fetch_response: Duration,
+    /// Silence while a transfer is streaming.
+    pub fetch_data: Duration,
+    pub fetch_ack: Duration,
+    /// Session-key handshake and Wi-Fi/FTP replies.
+    pub controls_reply: Duration,
+}
+
+impl Default for BleTimeouts {
+    fn default() -> Self {
+        Self {
+            fetch_response: Duration::from_secs(20),
+            fetch_data: Duration::from_secs(30),
+            fetch_ack: Duration::from_secs(20),
+            controls_reply: Duration::from_secs(30),
+        }
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -107,6 +129,9 @@ pub struct Config {
     /// Maximum duration of a BLE relay session in seconds.
     #[arg(long, env = "MONT_BLE_SESSION_TIMEOUT_SECS", default_value_t = 300)]
     pub ble_session_timeout_secs: u64,
+
+    #[arg(skip)]
+    pub ble_timeouts: BleTimeouts,
 
     /// Path to `mkgmap.jar` used to compile watch map tiles (`/maps/*`).
     /// A `lib/` directory next to the jar is picked up as classpath. When

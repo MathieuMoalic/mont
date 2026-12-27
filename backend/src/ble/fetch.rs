@@ -16,7 +16,6 @@ pub enum FetchType {
     Activity = 0x01,
     SportsSummaries = 0x05,
     SportsDetails = 0x06,
-    Stress = 0x13,
     RestingHr = 0x3a,
     MaxHr = 0x3d,
     Hrv = 0x49,
@@ -36,7 +35,6 @@ impl FetchType {
             Self::Activity => "activity",
             Self::SportsSummaries => "workout_summary",
             Self::SportsDetails => "workout",
-            Self::Stress => "stress",
             Self::RestingHr => "resting_hr",
             Self::MaxHr => "max_hr",
             Self::Hrv => "hrv",
@@ -47,11 +45,10 @@ impl FetchType {
     /// Name for a fetch-type id (inverse of [`FetchType::id`]).
     #[must_use]
     pub fn name_for_id(id: u8) -> &'static str {
-        const ALL: [FetchType; 8] = [
+        const ALL: [FetchType; 7] = [
             FetchType::Activity,
             FetchType::SportsSummaries,
             FetchType::SportsDetails,
-            FetchType::Stress,
             FetchType::RestingHr,
             FetchType::MaxHr,
             FetchType::Hrv,
@@ -70,6 +67,9 @@ impl FetchType {
 pub enum FetchEvent {
     /// Response said there is no data for the requested range.
     NoData,
+    /// The watch refused or failed the request (status byte). Says nothing
+    /// about whether data exists, so sync pointers must not move.
+    Rejected { status: u8 },
     /// Transfer accepted: expect `expected_len` payload bytes starting at
     /// `start_epoch` (watch "local-as-UTC" seconds).
     Response { expected_len: u32, start_epoch: i64 },
@@ -86,6 +86,9 @@ pub enum FetchEvent {
 enum State {
     AwaitingResponse,
     Streaming,
+    /// A packet was lost: discard the rest of the stream until its end marker,
+    /// so the leftovers cannot corrupt the next fetch.
+    Draining,
     AwaitingAckReply,
 }
 
@@ -121,7 +124,7 @@ impl FetchTracker {
         self.buffer.len()
     }
 
-    /// Build the fetch request payload for `since_epoch` (watch local-as-UTC
+    /// Build the fetch request payload for `since_epoch` (local-as-UTC
     /// seconds, truncated to the minute like Gadgetbridge's default).
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // calendar values are in range
@@ -152,11 +155,8 @@ impl FetchTracker {
         }
         match (self.state, payload[1]) {
             (State::AwaitingResponse, 0x01) => {
-                if payload[2] != 0x01 {
-                    return Some(FetchEvent::NoData);
-                }
-                if payload.len() < 15 {
-                    return Some(FetchEvent::NoData);
+                if payload[2] != 0x01 || payload.len() < 15 {
+                    return Some(FetchEvent::Rejected { status: payload[2] });
                 }
                 self.expected_len =
                     u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
@@ -174,7 +174,9 @@ impl FetchTracker {
             }
             (State::Streaming, 0x02) => {
                 if payload[2] != 0x01 {
-                    return None;
+                    self.buffer.clear();
+                    self.state = State::AwaitingResponse;
+                    return Some(FetchEvent::Rejected { status: payload[2] });
                 }
                 let crc_ok = if payload.len() >= 7 {
                     let received =
@@ -186,6 +188,13 @@ impl FetchTracker {
                 self.state = State::AwaitingAckReply;
                 let payload = std::mem::take(&mut self.buffer);
                 Some(FetchEvent::Complete { payload, crc_ok })
+            }
+            (State::Draining, 0x02) => {
+                self.state = State::AwaitingAckReply;
+                Some(FetchEvent::Complete {
+                    payload: Vec::new(),
+                    crc_ok: Some(false),
+                })
             }
             // The watch's ack-reply closes the operation from any state (GB
             // treats it as the operation end marker).
@@ -200,10 +209,11 @@ impl FetchTracker {
     /// Feed one raw data packet from characteristic 0x0005 (`{counter, bytes…}`).
     ///
     /// # Errors
-    /// Returns an error when the packet counter is not the expected increment.
+    /// Returns an error when the packet counter is not the expected increment;
+    /// the tracker then discards packets until the watch ends the transfer.
     pub fn on_data(&mut self, packet: &[u8]) -> Result<(), String> {
         if self.state != State::Streaming {
-            return Err("data packet while not streaming".into());
+            return Ok(());
         }
         if packet.is_empty() {
             return Err("empty data packet".into());
@@ -216,6 +226,8 @@ impl FetchTracker {
             }
             Some(last) => {
                 if counter != last.wrapping_add(1) {
+                    self.buffer.clear();
+                    self.state = State::Draining;
                     return Err(format!("packet counter {counter} after {last}"));
                 }
                 self.last_counter = Some(counter);
@@ -332,6 +344,22 @@ mod tests {
         t.on_data(&[7, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert!(t.on_data(&[7, 0]).is_err()); // repeat
         t.on_data(&[8, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            t.on_control(&[0x10, 0x02, 0x01, 0, 0, 0, 0]),
+            Some(FetchEvent::Complete {
+                payload: Vec::new(),
+                crc_ok: Some(false)
+            })
+        );
+    }
+
+    #[test]
+    fn refusal_is_not_no_data() {
+        let mut t = FetchTracker::new(FetchType::SportsDetails);
+        assert_eq!(
+            t.on_control(&[0x10, 0x01, 0x08]),
+            Some(FetchEvent::Rejected { status: 0x08 })
+        );
     }
 
     #[test]

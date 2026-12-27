@@ -53,7 +53,7 @@ async fn requests_with_different_x_forwarded_for_are_tracked_separately() {
 }
 
 #[tokio::test]
-async fn x_forwarded_for_with_multiple_ips_uses_first() {
+async fn x_forwarded_for_with_multiple_ips_is_accepted() {
     let app = TestApp::spawn().await;
     let client = reqwest::Client::new();
 
@@ -108,4 +108,23 @@ async fn authenticated_post_requests_work() {
             .await;
         assert_eq!(res.status(), 201);
     }
+}
+
+#[tokio::test]
+async fn made_up_forwarded_addresses_do_not_bypass_the_login_limit() {
+    let app = TestApp::spawn_with_password_hash(common::hash_password("correct horse")).await;
+    let mut last = 0;
+    for i in 0..6 {
+        last = app
+            .client
+            .post(app.url("/auth/login"))
+            .header("X-Forwarded-For", format!("10.9.8.{i}, 203.0.113.7"))
+            .json(&serde_json::json!({ "password": "wrong" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+    }
+    assert_eq!(last, 429);
 }

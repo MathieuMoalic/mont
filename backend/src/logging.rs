@@ -100,14 +100,11 @@ pub fn init_logging(config: &Config) -> LogGuards {
 /// 2xx/3xx -> INFO
 /// 4xx/5xx -> ERROR
 ///
-/// Includes query string.
+/// Includes the query string, without login tokens.
 pub async fn access_log(request: Request<Body>, next: Next) -> Response<Body> {
     let method = request.method().clone();
 
-    let uri = request.uri().clone();
-    let path = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
+    let path = get_path(request.uri());
 
     let res = next.run(request).await;
     let status = res.status().as_u16();
@@ -242,8 +239,20 @@ fn get_request_id(headers: &HeaderMap) -> String {
 }
 
 fn get_path(uri: &Uri) -> String {
-    uri.path_and_query()
-        .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string())
+    let Some(query) = uri.query() else {
+        return uri.path().to_string();
+    };
+    let query: Vec<&str> = query
+        .split('&')
+        .map(|pair| {
+            if pair.starts_with("token=") {
+                "token=<hidden>"
+            } else {
+                pair
+            }
+        })
+        .collect();
+    format!("{}?{}", uri.path(), query.join("&"))
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -284,5 +293,21 @@ fn make_preview(bytes: &Bytes) -> String {
         )
     } else {
         String::from_utf8_lossy(bytes).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_tokens_are_hidden() {
+        let path = |s: &str| get_path(&s.parse().expect("uri"));
+        assert_eq!(
+            path("/ble/ws?token=abc.def&source=app_open"),
+            "/ble/ws?token=<hidden>&source=app_open"
+        );
+        assert_eq!(path("/runs?limit=5"), "/runs?limit=5");
+        assert_eq!(path("/runs"), "/runs");
     }
 }

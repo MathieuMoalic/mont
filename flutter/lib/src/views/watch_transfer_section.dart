@@ -1,11 +1,7 @@
 import 'package:flutter/material.dart';
 
-import '../platform/kv_store.dart' as kv;
 import '../platform/ble_relay.dart' as ble_relay;
-
-// Shared with the maps screen (its upload flow reads the same credentials).
-const String kHotspotSsidKey = 'watch_hotspot_ssid';
-const String kHotspotPasswordKey = 'watch_hotspot_password';
+import '../watch_hotspot.dart';
 
 /// "Watch transfer" controls: toggles the watch's Wi-Fi hotspot and FTP
 /// server (what Gadgetbridge used to do before dropping the Cheetah Pro
@@ -19,46 +15,29 @@ class WatchTransferSection extends StatefulWidget {
 }
 
 class _WatchTransferSectionState extends State<WatchTransferSection> {
-  final TextEditingController _ssidCtrl = TextEditingController();
-  final TextEditingController _passwordCtrl = TextEditingController();
-
+  WatchHotspot? _hotspot;
   bool _busy = false;
   String? _error;
   String? _ftpAddress;
   String? _ftpUsername;
   String? _stateLine;
 
-  @override
-  void initState() {
-    super.initState();
-    _loadCredentials();
-  }
-
-  @override
-  void dispose() {
-    _ssidCtrl.dispose();
-    _passwordCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _loadCredentials() async {
-    final ssid = await kv.getString(kHotspotSsidKey);
-    final password = await kv.getString(kHotspotPasswordKey);
+  Future<void> _start() async {
+    final hotspot = await WatchHotspot.load();
     if (!mounted) return;
-    setState(() {
-      _ssidCtrl.text = ssid ?? '';
-      _passwordCtrl.text = password ?? '';
-    });
-  }
-
-  Future<void> _saveCredentials() async {
-    await kv.setString(kHotspotSsidKey, _ssidCtrl.text.trim());
-    await kv.setString(kHotspotPasswordKey, _passwordCtrl.text);
+    setState(() => _hotspot = hotspot);
+    await _run([
+      {
+        'k': 'hotspot_start',
+        'ssid': hotspot.ssid,
+        'password': hotspot.password,
+      },
+      {'k': 'ftp_start', 'root_dir': '/mnt/data'},
+    ]);
   }
 
   Future<void> _run(List<Map<String, dynamic>> actions) async {
     if (_busy) return;
-    await _saveCredentials();
     setState(() {
       _busy = true;
       _error = null;
@@ -115,44 +94,14 @@ class _WatchTransferSectionState extends State<WatchTransferSection> {
 
   @override
   Widget build(BuildContext context) {
-    final ssid = _ssidCtrl.text.trim();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        TextField(
-          controller: _ssidCtrl,
-          enabled: !_busy,
-          decoration: const InputDecoration(
-            labelText: 'Hotspot name (SSID)',
-            hintText: 'Shown on the phone when you search for Wi-Fi',
-          ),
-        ),
-        TextField(
-          controller: _passwordCtrl,
-          enabled: !_busy,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Hotspot password (min 8 chars)',
-          ),
-        ),
-        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
               child: FilledButton.icon(
-                onPressed:
-                    (_busy ||
-                        _ssidCtrl.text.trim().isEmpty ||
-                        _passwordCtrl.text.length < 8)
-                    ? null
-                    : () => _run([
-                        {
-                          'k': 'hotspot_start',
-                          'ssid': _ssidCtrl.text.trim(),
-                          'password': _passwordCtrl.text,
-                        },
-                        {'k': 'ftp_start', 'root_dir': '/mnt/data'},
-                      ]),
+                onPressed: _busy ? null : _start,
                 icon: _busy
                     ? const SizedBox(
                         width: 16,
@@ -192,7 +141,8 @@ class _WatchTransferSectionState extends State<WatchTransferSection> {
           ),
           const SizedBox(height: 4),
           Text(
-            '1. Join the Wi-Fi "$ssid" on this phone\n'
+            '1. Join the Wi-Fi "${_hotspot?.ssid}" with the password '
+            '${_hotspot?.password}\n'
             '2. Open an FTP app and connect to $_ftpAddress '
             '(user $_ftpUsername, no password)\n'
             '3. Copy the 11 folder to map/res/scl/\n'

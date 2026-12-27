@@ -6,8 +6,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api.dart' as api;
 import '../auth.dart';
+import '../platform/call_alerts.dart';
+import 'call_alerts_tile.dart';
 import 'login_page.dart';
+import 'profile_section.dart';
 import 'sync_button.dart';
+import '../watch_map_upload.dart';
 import 'watch_maps_screen.dart';
 import 'watch_transfer_section.dart';
 
@@ -270,6 +274,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'Dec',
   ];
 
+  String _watchMapsStatus() {
+    final upload = WatchMapUpload.instance;
+    return switch (upload.step) {
+      MapUploadStep.building => 'Building tiles…',
+      MapUploadStep.installing => 'Uploading to the watch…',
+      MapUploadStep.sendingRoute => 'Sending route…',
+      MapUploadStep.idle when upload.error != null => 'Failed: ${upload.error}',
+      MapUploadStep.idle when _mapsReady == false =>
+        'Upload a GPX route to the watch '
+            '(map tiles unavailable on this server)',
+      MapUploadStep.idle => 'Upload GPX routes and map areas to the watch',
+    };
+  }
+
   String _bleLogTime(String ts) {
     final t = DateTime.tryParse(ts)?.toLocal();
     if (t == null) return ts;
@@ -284,7 +302,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'sleep_session' => (Icons.bedtime_outlined, 'Sleep · $stored nights'),
       'activity' => (Icons.directions_walk, 'Activity · $stored min'),
       'hrv' => (Icons.favorite_outline, 'HRV · $stored samples'),
-      'stress' => (Icons.bolt, 'Stress · $stored samples'),
       'max_hr' => (Icons.speed, 'Max HR · $stored marks'),
       'resting_hr' => (Icons.monitor_heart, 'Resting HR · $stored marks'),
       _ => (Icons.sync, 'Sync'),
@@ -363,11 +380,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.map_outlined),
             title: const Text('Watch maps'),
-            subtitle: Text(
-              _mapsReady == false
-                  ? 'Upload a GPX route to the watch '
-                        '(map tiles unavailable on this server)'
-                  : 'Upload a GPX route to the watch — with or without map tiles',
+            subtitle: ListenableBuilder(
+              listenable: WatchMapUpload.instance,
+              builder: (context, _) => Text(_watchMapsStatus()),
             ),
             onTap: () => Navigator.of(
               context,
@@ -375,6 +390,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 32),
           if (_bleLog != null) ...[
+            if (CallAlerts.supported) const CallAlertsTile(),
             const SizedBox(height: 8),
             ExpansionTile(
               leading: const Icon(Icons.wifi_tethering_outlined),
@@ -384,6 +400,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 24),
           ],
+          const ProfileSection(),
+          const SizedBox(height: 32),
           const Text(
             'Charts',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),

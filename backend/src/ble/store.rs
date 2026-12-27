@@ -206,57 +206,40 @@ pub struct BleWorkout {
     pub treadmill: bool,
 }
 
-/// Insert or update a BLE-imported run (dedupe key: `source_file`).
+/// Whether a workout spanning `start..end` (unix seconds) is already in the
+/// database, or was deleted by the user and must stay deleted.
 ///
-/// Before inserting, checks for an existing run of the same calendar day
-/// with the same distance and duration (±1%) — the same physical workout
-/// previously imported through another source (e.g. the retired Gadgetbridge
-/// zip import, whose `source_file` differs so the unique index cannot catch
-/// it). A same distance+duration pair on a different date is a different
-/// run, not a duplicate. Returns `false` when a duplicate exists and nothing
-/// was inserted.
+/// Two workouts of one person cannot overlap in time, so an overlapping run is
+/// the same physical workout, whichever source it was imported from. Distance
+/// and duration are no identity: the same loop can be run twice in a day.
 ///
 /// # Errors
 /// Propagates sqlx errors.
-pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<bool, sqlx::Error> {
-    // Treadmill sessions have no GPS, so the distance differs from any
-    // watch-measured twin by more than the ±1% band — dedupe them only
-    // against other treadmill runs.
-    let dupe: Option<i64> = if workout.treadmill {
-        sqlx::query_scalar(
-            "SELECT id FROM runs \
-             WHERE treadmill = 1 \
-               AND substr(started_at, 1, 10) = substr(?, 1, 10) \
-               AND duration_s BETWEEN ? - 30 AND ? + 30 \
-             LIMIT 1",
-        )
-        .bind(&workout.started_at)
-        .bind(workout.duration_s)
-        .bind(workout.duration_s)
-        .fetch_optional(pool)
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "SELECT id FROM runs \
-             WHERE distance_m BETWEEN ? * 0.99 AND ? * 1.01 \
-               AND duration_s BETWEEN ? - 30 AND ? + 30 \
-               AND substr(started_at, 1, 10) = substr(?, 1, 10) \
-             LIMIT 1",
-        )
-        .bind(workout.distance_m)
-        .bind(workout.distance_m)
-        .bind(workout.duration_s)
-        .bind(workout.duration_s)
-        .bind(&workout.started_at)
-        .fetch_optional(pool)
-        .await?
-    };
-    if let Some(id) = dupe {
-        tracing::info!(
-            "BLE session: run matches existing run {id} (same distance+duration) — skipping insert"
-        );
-        return Ok(false);
-    }
+pub async fn is_known_workout(
+    pool: &SqlitePool,
+    source_file: &str,
+    start: i64,
+    end: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE source_file = ?1) \
+             OR EXISTS(SELECT 1 FROM blocked_runs WHERE source_file = ?1) \
+             OR EXISTS(SELECT 1 FROM runs \
+                 WHERE CAST(strftime('%s', started_at) AS INTEGER) < ?3 \
+                   AND CAST(strftime('%s', started_at) AS INTEGER) + duration_s > ?2)",
+    )
+    .bind(source_file)
+    .bind(start)
+    .bind(end)
+    .fetch_one(pool)
+    .await
+}
+
+/// Insert or update a BLE-imported run (dedupe key: `source_file`).
+///
+/// # Errors
+/// Propagates sqlx errors.
+pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO runs \
          (started_at, duration_s, distance_m, avg_hr, max_hr, avg_cadence, avg_stride_m, calories, source_file, treadmill) \
@@ -284,7 +267,7 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<b
     .bind(workout.treadmill)
     .execute(pool)
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 /// Attach the parsed GPS route (and weather) to a BLE-imported run. When the
@@ -334,24 +317,6 @@ pub fn rfc3339_utc(ts: i64) -> String {
         || "1970-01-01T00:00:00Z".to_string(),
         |dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     )
-}
-
-/// Insert per-minute stress samples (ignoring ones already stored).
-///
-/// # Errors
-/// Propagates sqlx errors.
-pub async fn store_stress_samples(
-    pool: &SqlitePool,
-    samples: &[crate::ble::parsers::StressSample],
-) -> Result<(), sqlx::Error> {
-    for s in samples {
-        sqlx::query("INSERT OR IGNORE INTO stress_samples (ts, stress) VALUES (?, ?)")
-            .bind(s.ts)
-            .bind(i64::from(s.stress))
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
 }
 
 /// Upsert sleep sessions and replace their stage rows.

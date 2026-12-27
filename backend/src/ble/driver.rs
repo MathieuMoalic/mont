@@ -22,29 +22,30 @@ use crate::ble::fetch::{FetchEvent, FetchTracker, FetchType};
 use crate::ble::file_transfer::{FILE_TRANSFER_ENDPOINT, FileSendStep, FileTransfer};
 use crate::ble::parsers::{
     parse_activity_samples, parse_hr_marks, parse_hrv_samples, parse_sleep_sessions,
-    parse_stress_samples,
 };
 use crate::ble::protocol::{
     CharacteristicInfo, EventFrame, RelayCommand, RelayEvent, ServiceInfo, command_frame,
 };
 use crate::ble::recorder::{FrameDir, SessionRecorder};
 use crate::ble::store;
+use crate::ble::user_info;
 use crate::models::AppState;
+use crate::profile::Profile;
 
 /// MTU requested after connecting (matches Gadgetbridge's `allowHighMtu`).
 const MTU_TARGET: u16 = 247;
 /// Grace period after sending `shutdown` before closing the socket.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
-/// Waiting for a fetch control response on 0x004b.
-const FETCH_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Silence timeout while streaming data on 0x0005.
-const FETCH_DATA_TIMEOUT: Duration = Duration::from_secs(30);
-/// Waiting for the ack reply after we ack a transfer.
-const FETCH_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Max activity re-request rounds per session (GB uses 10).
 const FETCH_MAX_ROUNDS: u32 = 20;
-/// Waiting for a Wi-Fi/FTP control reply on `0x0003`/`0x0006`.
-const CONTROLS_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Max workouts walked per session; a 30-day catch-up needs more than one
+/// round per day.
+const WORKOUT_MAX_ROUNDS: u32 = 80;
+/// A workout can reach the fetch endpoint a while after it ended, so the
+/// stored pointer never gets closer to now than this on "no data".
+const WORKOUT_POINTER_MARGIN_SECS: i64 = 12 * 3600;
+/// Hard cap on a session that is still making progress.
+const SESSION_HARD_CAP: Duration = Duration::from_secs(20 * 60);
 /// Settle after a controls session completes (short — no data to flush).
 const CONTROLS_SETTLE: Duration = Duration::from_secs(3);
 /// How long a held transfer session keeps the watch connected before
@@ -52,13 +53,15 @@ const CONTROLS_SETTLE: Duration = Duration::from_secs(3);
 const CONTROLS_HOLD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// FT transfer steps can be slow: the watch preps its flash first.
 const FT_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
-/// The only ack byte we ever send: "keep data on the watch" (0x01 would
-/// delete it and advance the watch's transfer pointer).
+/// Keep the data on the watch, so it can be fetched again.
 const ACK_KEEP_DATA: u8 = 0x09;
 /// Mark workouts as sent on the watch once imported (the summaries pointer
 /// only advances on 0x01 — with 0x09 the watch would re-send the oldest
 /// workout forever). mont stores workouts permanently, so nothing is lost.
 const ACK_MARK_SENT: u8 = 0x01;
+/// Average steps per minute below which a workout is a walk or a ride: the
+/// payload does not name its sport.
+const MIN_RUN_CADENCE: i64 = 120;
 
 pub const AUTH_CHAR: &str = "00000001-0000-3512-2118-0009af100700";
 pub const CHUNKED_WRITE_CHAR: &str = "00000016-0000-3512-2118-0009af100700";
@@ -112,11 +115,15 @@ struct Session {
     /// Resume point of the current fetch type (unix seconds).
     fetch_since: i64,
     fetch_results: Vec<serde_json::Value>,
-    /// The `since` the current workout-details round started from — a details
-    /// payload starting at-or-before this is a duplicate of an imported run.
-    workout_round_base: i64,
-    /// End of the last workout imported this session (non-advance guard).
-    last_workout_end: Option<i64>,
+    utc_offset: chrono::FixedOffset,
+    /// Repeat the current request after the ack reply (corrupt transfer).
+    fetch_retry_pending: bool,
+    fetch_give_up: bool,
+    /// Times in a row the watch answered with a workout behind the request.
+    workout_resends: u32,
+    /// The walk skipped a stretch of time without knowing what is in it, so
+    /// this session must not store how far it got.
+    workout_skipped_ahead: bool,
     /// Set once the session milestone is reached; the session settles for
     /// `ble_settle_secs` after this, then releases the watch.
     settled_at: Option<Instant>,
@@ -229,8 +236,11 @@ pub async fn run_session(mut socket: WebSocket, state: AppState, source: String)
         fetch_start_epoch: 0,
         fetch_since: 0,
         fetch_results: Vec::new(),
-        workout_round_base: 0,
-        last_workout_end: None,
+        utc_offset: *chrono::Local::now().offset(),
+        fetch_retry_pending: false,
+        fetch_give_up: false,
+        workout_resends: 0,
+        workout_skipped_ahead: false,
         settled_at: None,
         init_handshake: false,
         authenticated: None,
@@ -322,8 +332,12 @@ impl Session {
                 platform,
                 controls,
                 hold,
+                utc_offset_secs,
                 ..
             } => {
+                if let Some(offset) = utc_offset_secs.and_then(chrono::FixedOffset::east_opt) {
+                    self.utc_offset = offset;
+                }
                 tracing::info!(
                     "BLE session: client hello (platform {platform:?}, {} control actions, hold {hold})",
                     controls.len()
@@ -476,7 +490,7 @@ impl Session {
         }
         // Bulk fetch data arrives raw on 0x0005 (counter-prefixed packets).
         if char_uuid.eq_ignore_ascii_case(DATA_CHAR) {
-            return self.handle_data_packet(data).await;
+            return self.handle_data_packet(data);
         }
         // File-transfer V3 chunk acks arrive raw on the FT SEND char.
         if char_uuid.eq_ignore_ascii_case(FT_V3_CHAR) {
@@ -702,7 +716,7 @@ impl Session {
     /// behaves differently when the clock has never been confirmed.
     async fn send_current_time(&mut self) {
         use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
+        let now = chrono::Utc::now().with_timezone(&self.utc_offset);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -760,32 +774,14 @@ impl Session {
         tracing::info!("BLE session: sent Gadgetbridge connect init (MTU, battery)");
     }
 
-    /// GB `setUserInfo`: [0x01, 0x4f, 0x07, 0x00, 0x00, birth-y u16, month,
-    /// day, gender, height u16, weight u16 (×200), uid u64 (alias.hashCode),
-    /// region NUL-terminated, 0x09, alias NUL-terminated]. The endpoint is
+    /// Tell the watch who wears it (`0x0017`). The endpoint is
     /// encrypted-mandatory — requires the negotiated session key.
     async fn send_user_info_encrypted(&mut self) {
-        let alias = "mont";
-        // Java String.hashCode() of the alias
-        let mut uid: i32 = 0;
-        for b in alias.bytes() {
-            uid = uid.wrapping_mul(31).wrapping_add(i32::from(b));
-        }
-        let uid_bytes = u64::from(u32::try_from(uid).unwrap_or(0)).to_le_bytes();
-        let mut payload = vec![
-            0x01, 0x4f, 0x07, 0x00, 0x00, // USER_INFO_CMD_SET + fixed bytes
-            0xc6, 0x07, // birth year 1990
-            0x06, 0x01, // month, day
-            0x01, // gender
-            0xb0, 0x00, // height 176 cm
-            0x10, 0x27, // weight 50.0 kg × 200 = 10000
-        ];
-        payload.extend_from_slice(&uid_bytes);
-        payload.extend_from_slice(b"FR");
-        payload.push(0x00);
-        payload.push(0x09);
-        payload.extend_from_slice(alias.as_bytes());
-        payload.push(0x00);
+        let profile = Profile::load(&self.state.pool).await.unwrap_or_else(|e| {
+            tracing::error!("BLE session: cannot load the profile: {e}");
+            Profile::default()
+        });
+        let payload = user_info::encode(&profile);
         match self.encoder.encode_encrypted(0x0017, &payload) {
             Ok(frames) => {
                 tracing::info!("BLE session: sending encrypted user info (0x0017)");
@@ -1026,7 +1022,8 @@ impl Session {
     // ── watch controls (Wi-Fi hotspot / FTP) ──────────────────────────────────
 
     fn control_deadline_set(&mut self) {
-        self.control_deadline = Some(Instant::now() + CONTROLS_REPLY_TIMEOUT);
+        self.control_deadline =
+            Some(Instant::now() + self.state.config.ble_timeouts.controls_reply);
     }
 
     /// FT steps can be slow: the watch prepares its flash before replying.
@@ -1204,7 +1201,11 @@ impl Session {
                     "BLE session: control action {} (endpoint 0x{endpoint:04x}, encrypted {encrypted})",
                     action.name()
                 );
-                self.pending_control = Some((action, Instant::now() + CONTROLS_REPLY_TIMEOUT));
+                self.pending_control = Some((
+                    action,
+                    Instant::now() + self.state.config.ble_timeouts.controls_reply,
+                ));
+                self.control_deadline_set();
                 for frame in frames {
                     self.send_write(CHUNKED_WRITE_CHAR, frame, true).await;
                 }
@@ -1324,7 +1325,6 @@ impl Session {
             FetchType::SportsDetails,
             FetchType::SleepSession,
             FetchType::Activity,
-            FetchType::Stress,
             FetchType::Hrv,
             FetchType::MaxHr,
             FetchType::RestingHr,
@@ -1347,6 +1347,10 @@ impl Session {
         };
         self.fetch_round = 0;
         self.fetch_retried = false;
+        self.fetch_retry_pending = false;
+        self.fetch_give_up = false;
+        self.workout_resends = 0;
+        self.workout_skipped_ahead = false;
         self.fetch_since = 0; // per type — the first round loads the stored pointer
         self.begin_fetch_round(fetch_type).await;
     }
@@ -1366,14 +1370,16 @@ impl Session {
             if last > 0 { last } else { now - lookback }
         };
         self.fetch_since = since;
-        if fetch_type == FetchType::SportsDetails {
-            // remember the window start: details starting at-or-before this
-            // are duplicates of already-imported workouts
-            self.workout_round_base = since;
-        }
 
-        let tz = local_tz_quarter_hours();
-        let payload = FetchTracker::build_request(fetch_type, since, tz);
+        let tz = i8::try_from(self.utc_offset.local_minus_utc() / 900).unwrap_or(0);
+        // The watch reads the requested time in the timezone sent with it. The
+        // other pointers are already local: their samples are timestamped so.
+        let requested = if fetch_type == FetchType::SportsDetails {
+            since + i64::from(tz) * 900
+        } else {
+            since
+        };
+        let payload = FetchTracker::build_request(fetch_type, requested, tz);
         tracing::info!(
             "BLE session: fetching {fetch_type:?} since {} (round {})",
             store::utc_date(since),
@@ -1385,7 +1391,7 @@ impl Session {
         .await;
         self.fetch = Some(FetchTracker::new(fetch_type));
         self.phase = Phase::Fetching;
-        self.fetch_deadline = Some(Instant::now() + FETCH_RESPONSE_TIMEOUT);
+        self.fetch_deadline = Some(Instant::now() + self.state.config.ble_timeouts.fetch_response);
         self.recorder.log(
             FrameDir::Sys,
             &json!({"event": "fetch_request", "type": fetch_type.id(), "since": since}),
@@ -1408,6 +1414,15 @@ impl Session {
         };
         match event {
             FetchEvent::NoData => self.handle_fetch_no_data(fetch_type).await,
+            FetchEvent::Rejected { status } => {
+                tracing::warn!("BLE session: {fetch_type:?}: watch refused ({status:#04x})");
+                self.fetch_results.push(json!({
+                    "type": fetch_type.id(), "status": "rejected",
+                    "error": format!("the watch refused the request ({status:#04x})"),
+                }));
+                self.fetch = None;
+                self.next_fetch().await;
+            }
             FetchEvent::Response {
                 expected_len,
                 start_epoch,
@@ -1417,65 +1432,73 @@ impl Session {
                     store::utc_date(start_epoch)
                 );
                 self.fetch_start_epoch = start_epoch;
-                self.fetch_deadline = Some(Instant::now() + FETCH_DATA_TIMEOUT);
+                self.fetch_deadline =
+                    Some(Instant::now() + self.state.config.ble_timeouts.fetch_data);
                 // {0x02} = start the data transfer
                 for frame in self.encoder.encode(0x004b, &[0x02]) {
                     self.send_write(CHUNKED_WRITE_CHAR, frame, true).await;
                 }
             }
             FetchEvent::Complete { payload, crc_ok } => {
-                if crc_ok == Some(false) {
-                    tracing::error!(
-                        "BLE session: {fetch_type:?}: CRC mismatch — dropping batch, keeping data on watch"
-                    );
-                    self.fetch_results.push(json!({
-                        "type": fetch_type.id(), "status": "crc_error",
-                    }));
-                } else if let Err(e) = self.store_fetch_payload(fetch_type, &payload).await {
-                    tracing::error!("BLE session: {fetch_type:?}: store failed: {e}");
-                    self.fetch_results.push(json!({
-                        "type": fetch_type.id(), "status": "store_error", "error": e,
-                    }));
-                }
-                self.send_fetch_ack(Self::ack_byte_for(fetch_type)).await;
+                let ack = if crc_ok == Some(false) {
+                    if self.fetch_retried {
+                        tracing::error!("BLE session: {fetch_type:?}: corrupt again — skipping");
+                        self.fetch_give_up = true;
+                        self.fetch_results.push(json!({
+                            "type": fetch_type.id(), "status": "crc_error",
+                            "error": "the transfer arrived corrupt twice",
+                        }));
+                    } else {
+                        tracing::warn!("BLE session: {fetch_type:?}: corrupt transfer — retrying");
+                        self.fetch_retried = true;
+                        self.fetch_retry_pending = true;
+                    }
+                    ACK_KEEP_DATA
+                } else {
+                    match self.store_fetch_payload(fetch_type, &payload).await {
+                        Ok(ack) => {
+                            self.fetch_retried = false;
+                            ack
+                        }
+                        Err(e) => {
+                            tracing::error!("BLE session: {fetch_type:?}: store failed: {e}");
+                            self.fetch_give_up = true;
+                            self.fetch_results.push(json!({
+                                "type": fetch_type.id(), "status": "store_error", "error": e,
+                            }));
+                            ACK_KEEP_DATA
+                        }
+                    }
+                };
+                self.send_fetch_ack(ack).await;
                 // tracker stays alive for the ack reply
             }
-            FetchEvent::Acked => {
-                self.fetch = None;
-                self.fetch_deadline = None;
-                match fetch_type {
-                    FetchType::Activity => {
-                        // Activity fetches repeat until caught up.
-                        if self.wants_another_round(FetchType::Activity) {
-                            self.fetch_round += 1;
-                            if self.fetch_round < FETCH_MAX_ROUNDS {
-                                self.begin_fetch_round(FetchType::Activity).await;
-                                return true;
-                            }
-                            tracing::warn!("BLE session: activity fetch hit the round cap");
-                        }
-                        self.next_fetch().await;
-                    }
-                    FetchType::SportsDetails => {
-                        // workout loop: keep walking while the last details
-                        // payload ended before now
-                        if self.wants_another_round(FetchType::SportsDetails)
-                            && self.fetch_round < FETCH_MAX_ROUNDS
-                        {
-                            self.fetch_round += 1;
-                            self.begin_fetch_round(FetchType::SportsDetails).await;
-                        } else {
-                            if self.fetch_round >= FETCH_MAX_ROUNDS {
-                                tracing::warn!("BLE session: workout loop hit the round cap");
-                            }
-                            self.next_fetch().await;
-                        }
-                    }
-                    _ => self.next_fetch().await,
-                }
-            }
+            FetchEvent::Acked => self.handle_fetch_acked(fetch_type).await,
         }
         true
+    }
+
+    async fn handle_fetch_acked(&mut self, fetch_type: FetchType) {
+        self.fetch = None;
+        self.fetch_deadline = None;
+        if std::mem::take(&mut self.fetch_retry_pending) {
+            self.begin_fetch_round(fetch_type).await;
+            return;
+        }
+        let max_rounds = match fetch_type {
+            FetchType::Activity => FETCH_MAX_ROUNDS,
+            FetchType::SportsDetails => WORKOUT_MAX_ROUNDS,
+            _ => 0,
+        };
+        if !self.fetch_give_up && max_rounds > 0 && self.wants_another_round(fetch_type) {
+            self.fetch_round += 1;
+            if self.fetch_round < max_rounds {
+                self.begin_fetch_round(fetch_type).await;
+                return;
+            }
+            tracing::warn!("BLE session: {fetch_type:?} fetch hit the round cap");
+        }
+        self.next_fetch().await;
     }
 
     /// "No data" from the watch means we are caught up — advance the pointer
@@ -1483,11 +1506,25 @@ impl Session {
     /// ack reply moves us on).
     async fn handle_fetch_no_data(&mut self, fetch_type: FetchType) {
         tracing::info!("BLE session: {fetch_type:?}: no data");
-        if matches!(
-            fetch_type,
-            FetchType::Activity | FetchType::Stress | FetchType::SportsDetails
-        ) {
-            let now = chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
+        if fetch_type == FetchType::SportsDetails {
+            let reached = if self.workout_skipped_ahead {
+                // Later syncs try the skipped stretch again, but not forever:
+                // walking an ever longer history would hit the round cap.
+                now - self.state.config.ble_fetch_lookback_days * 86_400
+            } else {
+                self.fetch_since.min(now - WORKOUT_POINTER_MARGIN_SECS)
+            };
+            self.fetch_since = now;
+            let stored = store::load_sync_state(&self.state.pool, fetch_type.id())
+                .await
+                .unwrap_or(0);
+            if reached > stored
+                && let Err(e) = self.store_workout_pointer(reached).await
+            {
+                tracing::error!("BLE session: sync state update failed: {e}");
+            }
+        } else if fetch_type == FetchType::Activity {
             self.fetch_since = now;
             if let Err(e) =
                 store::update_sync_state(&self.state.pool, fetch_type.id(), now, ACK_KEEP_DATA)
@@ -1498,13 +1535,13 @@ impl Session {
         }
         self.fetch_results
             .push(json!({"type": fetch_type.id(), "status": "no_data"}));
-        self.send_fetch_ack(Self::ack_byte_for(fetch_type)).await;
+        self.send_fetch_ack(ACK_KEEP_DATA).await;
     }
 
     /// Whether another round of `fetch_type` is needed to catch up to now.
     fn wants_another_round(&self, fetch_type: FetchType) -> bool {
         match fetch_type {
-            FetchType::Activity | FetchType::Stress | FetchType::SportsDetails => {
+            FetchType::Activity | FetchType::SportsDetails => {
                 let now = chrono::Utc::now().timestamp();
                 self.fetch_since + 120 < now
             }
@@ -1513,48 +1550,32 @@ impl Session {
     }
 
     /// Feed one raw data packet from characteristic 0x0005.
-    async fn handle_data_packet(&mut self, data: &[u8]) -> bool {
+    fn handle_data_packet(&mut self, data: &[u8]) -> bool {
         let Some(fetch) = self.fetch.as_mut() else {
             return true;
         };
         if let Err(e) = fetch.on_data(data) {
-            tracing::error!("BLE session: fetch data error: {e}");
-            self.fetch = None;
-            self.fetch_deadline = None;
-            // Abort this type; keep-data policy means nothing is lost.
-            self.fetch_results
-                .push(json!({"status": "data_error", "error": e}));
-            self.next_fetch().await;
-            return true;
+            tracing::warn!("BLE session: fetch data error: {e} — discarding this transfer");
         }
-        self.fetch_deadline = Some(Instant::now() + FETCH_DATA_TIMEOUT);
+        self.fetch_deadline = Some(Instant::now() + self.state.config.ble_timeouts.fetch_data);
         true
     }
 
-    /// Ack the current transfer. `0x09` keeps the data on the watch (health
-    /// windows stay re-fetchable); `0x01` marks workouts as sent — required,
-    /// or the watch re-sends the oldest summary forever.
+    /// Ack the current transfer. `0x09` keeps the data on the watch; `0x01`
+    /// lets the watch drop it, so it is only for workouts that are stored.
     async fn send_fetch_ack(&mut self, ack_byte: u8) {
-        self.fetch_deadline = Some(Instant::now() + FETCH_ACK_TIMEOUT);
+        self.fetch_deadline = Some(Instant::now() + self.state.config.ble_timeouts.fetch_ack);
         for frame in self.encoder.encode(0x004b, &[0x03, ack_byte]) {
             self.send_write(CHUNKED_WRITE_CHAR, frame, true).await;
         }
     }
 
-    /// The ack byte for a fetch type: workouts are marked sent after import.
-    const fn ack_byte_for(fetch_type: FetchType) -> u8 {
-        match fetch_type {
-            FetchType::SportsSummaries | FetchType::SportsDetails => ACK_MARK_SENT,
-            _ => ACK_KEEP_DATA,
-        }
-    }
-
-    /// Parse and store a completed fetch payload.
+    /// Returns the ack byte to answer the transfer with.
     async fn store_fetch_payload(
         &mut self,
         fetch_type: FetchType,
         payload: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<u8, String> {
         let start = self.fetch_start_epoch;
         match fetch_type {
             FetchType::Activity => {
@@ -1636,20 +1657,17 @@ impl Session {
                     "dates": dates,
                 }));
             }
-            FetchType::Stress => {
-                self.store_stress_payload(payload, start).await?;
-            }
             FetchType::SleepSession => {
                 self.store_sleep_session_payload(payload).await?;
             }
             FetchType::SportsDetails => {
-                self.store_workout_details(payload).await?;
+                return self.store_workout_details(payload).await;
             }
             // unused: this firmware's 0x05 ignores `since` and always returns
             // its oldest summary, so workouts enumerate via 0x06 instead
             FetchType::SportsSummaries => {}
         }
-        Ok(())
+        Ok(ACK_KEEP_DATA)
     }
 
     /// Parse and store one 0x48 sleep-session payload (594-byte records);
@@ -1677,265 +1695,142 @@ impl Session {
         Ok(())
     }
 
-    /// Parse and store a stress-auto payload (1 byte per minute); advance the
-    /// pointer past it, or mark caught up when the watch re-sends the window.
-    async fn store_stress_payload(&mut self, payload: &[u8], start: i64) -> Result<(), String> {
-        let samples = parse_stress_samples(payload, start);
-        let count = samples.len();
-        store::store_stress_samples(&self.state.pool, &samples)
-            .await
-            .map_err(|e| e.to_string())?;
-        let last_ts = start + i64::try_from(count).unwrap_or(0) * 60;
-        store::update_sync_state(
-            &self.state.pool,
-            FetchType::Stress.id(),
-            last_ts,
-            ACK_KEEP_DATA,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if last_ts <= self.fetch_since {
-            // watch re-sent the same window — treat as caught up
-            tracing::info!("BLE session: stress fetch made no progress — treating as caught up");
-            self.fetch_since = chrono::Utc::now().timestamp();
-            store::update_sync_state(
-                &self.state.pool,
-                FetchType::Stress.id(),
-                self.fetch_since,
-                ACK_KEEP_DATA,
+    /// Import one 0x06 details payload and step the walk past it. Returns the
+    /// ack byte: only a stored workout may be dropped by the watch.
+    async fn store_workout_details(&mut self, payload: &[u8]) -> Result<u8, String> {
+        let gps = crate::routes::runs::parse_zeppos_raw_details_bin(payload);
+        let (workout, start, end) = if let Some(parsed) = &gps {
+            // The TIMESTAMP TLV is the moment the watch WROTE the details
+            // record — the workout's end. GPS-track offsets run 0..last_t from
+            // the true start, so start = TLV − last_t.
+            let end = parsed.end_epoch.unwrap_or(self.fetch_start_epoch);
+            let start = end - parsed.route.last().and_then(|p| p.t).unwrap_or(0);
+            let mut workout = gps_workout(parsed, start);
+            // `source_file` keeps the GPS-based start: it is how runs the
+            // user deleted are recognised.
+            let began = parsed.first_epoch.unwrap_or(start);
+            workout.started_at = store::rfc3339_utc(began);
+            (workout, began, end)
+        } else if let Some(treadmill) =
+            crate::routes::runs::parse_zeppos_treadmill_details_bin(payload)
+        {
+            let start = treadmill.start_epoch;
+            (
+                treadmill_workout(&treadmill),
+                start,
+                start + treadmill.wall_span_s,
             )
-            .await
-            .map_err(|e| e.to_string())?;
         } else {
-            self.fetch_since = last_ts;
-        }
-        tracing::info!("BLE session: stored {count} stress samples");
-        self.fetch_results.push(json!({
-            "type": FetchType::Stress.id(), "status": "ok", "samples": count,
-        }));
-        Ok(())
-    }
+            return self.skip_unsupported_workout(payload).await;
+        };
 
-    /// GPS-less details payload: import a treadmill run (checkpoint/sample
-    /// structure); unknown formats are dumped in full for analysis. The
-    /// treadmill ack keeps the summary re-fetchable until the DB pointer
-    /// passes it.
-    async fn store_treadmill_workout(&mut self, payload: &[u8]) -> Result<(), String> {
-        let Some(treadmill) = crate::routes::runs::parse_zeppos_treadmill_details_bin(payload)
-        else {
-            use std::fmt::Write as _;
-            let mut hex_all = String::new();
-            for b in payload.iter().take(65_536) {
-                let _ = write!(hex_all, "{b:02x}");
-            }
-            tracing::info!(
-                "BLE session: undecodable details payload ({} bytes): {}",
-                payload.len(),
-                hex_all
-            );
-            return Ok(());
-        };
-        let start = treadmill.start_epoch;
-        // The details record covers the wall span (pauses included); the
-        // stored duration is the active time. The pointer must clear the wall.
-        let end = start + treadmill.wall_span_s;
-        // the watch's filter is day-granular: a workout ending today is
-        // re-sent on every request that touches today — jump past it
-        if end <= self.workout_round_base {
-            let next_day = (end.div_euclid(86_400) + 1) * 86_400;
-            tracing::info!(
-                "BLE session: re-sent known treadmill workout (end {} <= since {}) — jumping to {}",
-                store::utc_date(end),
-                store::utc_date(self.workout_round_base),
-                store::utc_date(next_day)
-            );
-            self.fetch_since = next_day;
-            store::update_sync_state(
-                &self.state.pool,
-                FetchType::SportsDetails.id(),
-                self.fetch_since,
-                ACK_KEEP_DATA,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            self.fetch_results.push(json!({
-                "type": FetchType::SportsDetails.id(),
-                "status": "duplicate",
-                "treadmill": true,
-            }));
-            return Ok(());
+        if workout.avg_cadence.is_none_or(|c| c < MIN_RUN_CADENCE) {
+            return self.skip_unsupported_workout(payload).await;
         }
-        #[allow(clippy::cast_precision_loss)]
-        let distance_m = treadmill.distance_m;
-        tracing::info!(
-            "BLE session: treadmill workout: start={} duration={}s distance={}m hr={:?}/{} cadence={:?}",
-            store::utc_date(start),
-            treadmill.duration_s,
-            treadmill.distance_m,
-            treadmill.avg_hr,
-            treadmill.max_hr.unwrap_or(0),
-            treadmill.avg_cadence
-        );
-        let workout = store::BleWorkout {
-            source_file: format!("ble-{}", store::rfc3339_utc(start)),
-            started_at: store::rfc3339_utc(start),
-            duration_s: treadmill.duration_s,
-            distance_m,
-            avg_hr: treadmill.avg_hr,
-            max_hr: treadmill.max_hr,
-            avg_cadence: treadmill.avg_cadence,
-            avg_stride_m: None,
-            calories: crate::routes::runs::estimate_calories(
-                distance_m,
-                treadmill.duration_s,
-                treadmill.avg_hr,
-            ),
-            treadmill: true,
-        };
-        store::upsert_ble_run(&self.state.pool, &workout)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.fetch_since = start + treadmill.wall_span_s + 60;
-        store::update_sync_state(
+
+        let known = store::is_known_workout(
             &self.state.pool,
-            FetchType::SportsDetails.id(),
-            self.fetch_since,
-            ACK_KEEP_DATA,
+            &workout.source_file,
+            start,
+            end.max(start + 1),
         )
         .await
         .map_err(|e| e.to_string())?;
+        if known {
+            tracing::info!("BLE session: {} is already imported", workout.source_file);
+        } else {
+            store::upsert_ble_run(&self.state.pool, &workout)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(parsed) = &gps {
+                self.attach_route_and_weather(&workout.source_file, start, parsed)
+                    .await?;
+            }
+            tracing::info!("BLE session: imported {}", workout.source_file);
+        }
         self.fetch_results.push(json!({
             "type": FetchType::SportsDetails.id(),
-            "status": "ok",
-            "treadmill": true,
-            "records": 1,
+            "status": if known { "duplicate" } else { "ok" },
+            "start": workout.source_file, "treadmill": workout.treadmill,
+            "duration_s": workout.duration_s, "distance_m": workout.distance_m,
         }));
+        self.step_past_workout(start, end).await?;
+        Ok(ACK_MARK_SENT)
+    }
+
+    /// Report a workout that is not a run or that no parser understands (a
+    /// ride, strength, a very short run…), keep its raw bytes, and step past
+    /// it so it cannot block the workouts behind it.
+    async fn skip_unsupported_workout(&mut self, payload: &[u8]) -> Result<u8, String> {
+        let (start, end) = crate::routes::runs::details_span(payload)
+            .unwrap_or((self.fetch_since, self.fetch_since));
+        let file = self
+            .state
+            .config
+            .ble_sessions_dir()
+            .join(format!("unsupported-workout-{end}.bin"));
+        if let Err(e) = std::fs::write(&file, payload) {
+            tracing::warn!("BLE session: cannot keep {}: {e}", file.display());
+        }
+        tracing::warn!(
+            "BLE session: unsupported workout ending {} ({} bytes)",
+            store::rfc3339_utc(end),
+            payload.len()
+        );
+        if next_minute(start) > self.fetch_since {
+            self.fetch_results.push(json!({
+                "type": FetchType::SportsDetails.id(), "status": "unsupported",
+                "error": format!(
+                    "activity ending {} is not a run Mont can read — skipped",
+                    store::rfc3339_utc(end).replace('T', " ").trim_end_matches('Z')
+                ),
+            }));
+        }
+        self.step_past_workout(start, end).await?;
+        Ok(ACK_KEEP_DATA)
+    }
+
+    /// Choose the next request time after receiving a workout. The watch
+    /// returns the first workout that started at or after the request; should
+    /// it send the same one again anyway, ask from further and further ahead.
+    async fn step_past_workout(&mut self, start: i64, end: i64) -> Result<(), String> {
+        let after = next_minute(start);
+        if after > self.fetch_since {
+            self.workout_resends = 0;
+            self.fetch_since = after;
+            if self.workout_skipped_ahead {
+                return Ok(());
+            }
+            return self.store_workout_pointer(after).await;
+        }
+        self.workout_resends += 1;
+        let next = if self.workout_resends == 1 {
+            next_minute(end)
+        } else {
+            self.workout_skipped_ahead = true;
+            if self.workout_resends == 2 {
+                end + 3600
+            } else {
+                self.fetch_since + 86_400
+            }
+        };
+        self.fetch_since = next.max(self.fetch_since + 60);
+        tracing::info!(
+            "BLE session: watch re-sent a workout behind the request — asking from {}",
+            store::rfc3339_utc(self.fetch_since)
+        );
         Ok(())
     }
 
-    /// Parse one 0x06 details payload: this is the workout importer. The
-    /// payload's TIMESTAMP TLV gives the workout start, the track points give
-    /// duration/distance/HR, and the GPS route attaches to the run. The
-    /// pointer advances strictly past the workout so the next round enumerates
-    /// the next one.
-    async fn store_workout_details(&mut self, payload: &[u8]) -> Result<(), String> {
-        let Some(parsed) = crate::routes::runs::parse_zeppos_raw_details_bin(payload) else {
-            return self.store_treadmill_workout(payload).await;
-        };
-        // The details TIMESTAMP TLV is the moment the watch WROTE the details
-        // record — the workout's end, not its start. GPS-track offsets run
-        // 0..last_t from the true start, so start = TLV − last_t. (Verified
-        // against Gadgetbridge imports of the same physical runs: the old
-        // convention recorded runs up to an hour "late".)
-        let tlv_ts = parsed.start_epoch.unwrap_or(self.fetch_start_epoch);
-        let last_t = parsed.route.last().and_then(|p| p.t).unwrap_or(0);
-        let start = tlv_ts - last_t;
-        let end = tlv_ts;
-        let source_file = format!("ble-{}", store::rfc3339_utc(start));
-        tracing::info!(
-            "BLE session: workout details: start={} points={} active={}s wall={}s distance={:.0}m hr={:?}/{}",
-            store::utc_date(start),
-            parsed.route.len(),
-            parsed.duration_s,
-            last_t,
-            parsed.distance_m,
-            parsed.avg_hr,
-            parsed.max_hr.unwrap_or(0)
-        );
-
-        // the watch's workout filter appears to be DAY-granular (END >= start
-        // of since's day): a workout may be re-sent when since falls on the
-        // same day. Handle both cases:
-        // - re-send of a workout starting at-or-before this round's since →
-        //   jump the pointer to the next day boundary and keep walking
-        //   (duplicate: already imported, nothing to do)
-        // - workout entirely behind the window → caught up
-        let start_before_window = start <= self.workout_round_base;
-        let entirely_behind = end <= self.workout_round_base;
-        if start_before_window || entirely_behind {
-            if start_before_window {
-                let next_day = (start.div_euclid(86_400) + 1) * 86_400;
-                tracing::info!(
-                    "BLE session: re-sent known workout (start {} <= since {}) — jumping to {}",
-                    store::utc_date(start),
-                    store::utc_date(self.workout_round_base),
-                    store::utc_date(next_day)
-                );
-                self.fetch_since = next_day;
-            } else {
-                tracing::info!("BLE session: workout ends before the window — caught up");
-                self.fetch_since = chrono::Utc::now().timestamp();
-            }
-            store::update_sync_state(
-                &self.state.pool,
-                FetchType::SportsDetails.id(),
-                self.fetch_since,
-                ACK_KEEP_DATA,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            self.fetch_results.push(json!({
-                "type": FetchType::SportsDetails.id(),
-                "status": if start_before_window { "duplicate" } else { "behind_window" },
-            }));
-            return Ok(());
-        }
-
-        let workout = store::BleWorkout {
-            source_file: source_file.clone(),
-            started_at: store::rfc3339_utc(start),
-            // Active (paused-excluded) time — the watch timer's own duration.
-            // `start`/`end` stay wall-clock based for the fetch pointer.
-            duration_s: parsed.duration_s.max(1),
-            distance_m: parsed.distance_m,
-            avg_hr: parsed.avg_hr.filter(|h| (1..255).contains(h)),
-            max_hr: parsed.max_hr.filter(|h| (1..255).contains(h)),
-            avg_cadence: parsed.avg_cadence,
-            avg_stride_m: parsed.avg_stride_m,
-            calories: crate::routes::runs::estimate_calories(
-                parsed.distance_m,
-                parsed.duration_s,
-                parsed.avg_hr,
-            ),
-            treadmill: false,
-        };
-        let inserted = store::upsert_ble_run(&self.state.pool, &workout)
-            .await
-            .map_err(|e| e.to_string())?;
-        if inserted {
-            self.attach_route_and_weather(&source_file, start, &parsed)
-                .await?;
-        }
-
-        // advance STRICTLY past this workout: the watch's filter is
-        // end-inclusive, so requesting since=end re-returns the same workout.
-        // A re-served identical workout means the watch isn't advancing —
-        // stop the loop (imports are idempotent; nothing is lost).
-        if self.last_workout_end == Some(end) {
-            tracing::info!("BLE session: workout loop not advancing — caught up");
-            self.fetch_since = chrono::Utc::now().timestamp();
-        } else {
-            self.last_workout_end = Some(end);
-            self.fetch_since = end + 60;
-        }
+    async fn store_workout_pointer(&self, ts: i64) -> Result<(), String> {
         store::update_sync_state(
             &self.state.pool,
             FetchType::SportsDetails.id(),
-            self.fetch_since,
+            ts,
             ACK_KEEP_DATA,
         )
         .await
-        .map_err(|e| e.to_string())?;
-        tracing::info!(
-            "BLE session: run imported ({source_file}, {} points)",
-            parsed.route.len()
-        );
-        self.fetch_results.push(json!({
-            "type": FetchType::SportsDetails.id(), "status": "ok",
-            "start": source_file, "route_points": parsed.route.len(),
-            "duration_s": parsed.duration_s, "distance_m": parsed.distance_m,
-        }));
-        Ok(())
+        .map_err(|e| e.to_string())
     }
 
     /// Attach the GPS route, elevation and weather to an imported run.
@@ -1962,8 +1857,10 @@ impl Session {
         .await
         .map_err(|e| e.to_string())
     }
-    /// Handle an expired fetch deadline (the watch silently ignores requests
-    /// older than its transfer pointer — retry once from a newer date).
+
+    /// Handle an expired fetch deadline: repeat the request once. The watch
+    /// silently ignores requests older than its own transfer pointer, so the
+    /// workout walk then tries more recent start times before giving up.
     async fn fetch_deadline_hit(&mut self) {
         let Some(fetch) = self.fetch.take() else {
             self.fetch_deadline = None;
@@ -1971,25 +1868,34 @@ impl Session {
         };
         let fetch_type = fetch.fetch_type();
         self.fetch_deadline = None;
-        if fetch_type == FetchType::Activity && !self.fetch_retried {
-            // maybe mid-transfer stall: one fresh round from a newer date
+        self.fetch_retry_pending = false;
+        if !self.fetch_retried {
             self.fetch_retried = true;
-            self.fetch_round += 1;
-            tracing::warn!("BLE session: {fetch_type:?} timed out, retrying from yesterday");
+            tracing::warn!("BLE session: {fetch_type:?} timed out, retrying");
             self.begin_fetch_round(fetch_type).await;
             return;
         }
-        if !self.fetch_retried {
-            // Retry once from yesterday — covers the watch pointer quirk.
-            self.fetch_retried = true;
-            self.fetch_round += 1;
-            tracing::warn!("BLE session: {fetch_type:?} timed out, retrying from yesterday");
-            self.begin_fetch_round(fetch_type).await;
-            return;
+        if fetch_type == FetchType::SportsDetails {
+            let now = chrono::Utc::now().timestamp();
+            let newer = [7, 1]
+                .map(|days| now - days * 86_400)
+                .into_iter()
+                .find(|since| *since > self.fetch_since + 3600);
+            if let Some(since) = newer {
+                tracing::warn!(
+                    "BLE session: workouts timed out again, trying from {}",
+                    store::utc_date(since)
+                );
+                self.fetch_since = since;
+                self.workout_skipped_ahead = true;
+                self.begin_fetch_round(fetch_type).await;
+                return;
+            }
         }
         tracing::error!("BLE session: {fetch_type:?} timed out again — skipping");
-        self.fetch_results
-            .push(json!({"type": fetch_type.id(), "status": "timeout"}));
+        self.fetch_results.push(json!({
+            "type": fetch_type.id(), "status": "timeout", "error": "the watch did not answer",
+        }));
         self.next_fetch().await;
     }
 
@@ -2016,6 +1922,15 @@ impl Session {
                     "status": "timeout",
                 }));
                 self.run_next_control_action().await;
+            } else if self.init_handshake {
+                tracing::warn!("BLE session: session-key handshake timed out — fetching anyway");
+                self.init_handshake = false;
+                self.encoder.set_mtu(self.negotiated_mtu);
+                self.start_fetch_phase().await;
+            } else if self.phase == Phase::Controls && self.control_results.is_empty() {
+                tracing::error!("BLE session: watch controls handshake timed out");
+                self.initiate_shutdown("controls_timeout").await;
+                return Some(Instant::now() + SHUTDOWN_GRACE);
             }
         }
         if let Some(deadline) = self.hold_deadline
@@ -2030,7 +1945,16 @@ impl Session {
             self.fetch_deadline_hit().await;
         }
         let timeout = Duration::from_secs(self.state.config.ble_session_timeout_secs);
-        if self.started.elapsed() > timeout {
+        // Fetching, holding and settling each have their own deadline: none is
+        // stuck just because the session takes long.
+        let busy =
+            self.fetch.is_some() || self.hold_deadline.is_some() || self.settled_at.is_some();
+        let limit = if busy {
+            SESSION_HARD_CAP.max(timeout)
+        } else {
+            timeout
+        };
+        if self.started.elapsed() > limit {
             tracing::warn!("BLE session: overall timeout reached");
             self.initiate_shutdown("session_timeout").await;
             return Some(Instant::now() + SHUTDOWN_GRACE);
@@ -2128,7 +2052,7 @@ impl Session {
             .filter(|r| {
                 matches!(
                     r["status"].as_str(),
-                    Some("timeout" | "crc_error" | "store_error" | "data_error")
+                    Some("timeout" | "crc_error" | "store_error" | "rejected")
                 )
             })
             .count();
@@ -2241,7 +2165,7 @@ impl Session {
                         });
                     }
                 }
-                "crc_error" | "store_error" | "data_error" | "timeout" => {
+                "crc_error" | "store_error" | "rejected" | "timeout" | "unsupported" => {
                     entries.push(store::SyncLogEntry {
                         ts: now.clone(),
                         source: self.source.clone(),
@@ -2251,7 +2175,7 @@ impl Session {
                         detail: r["error"].as_str().unwrap_or("").to_string(),
                     });
                 }
-                // no_data / duplicate / behind_window: nothing was imported
+                // no_data / duplicate: nothing was imported
                 _ => {}
             }
         }
@@ -2338,10 +2262,47 @@ fn parse_service_list(payload: &[u8]) -> Option<Vec<(u16, u8)>> {
     )
 }
 
-/// Current local UTC offset in quarter-hours (the fetch request's tz byte).
-fn local_tz_quarter_hours() -> i8 {
-    let offset_secs = chrono::Local::now().offset().local_minus_utc();
-    i8::try_from(offset_secs / 900).unwrap_or(0)
+fn gps_workout(parsed: &crate::routes::runs::ParsedRawDetailsRun, start: i64) -> store::BleWorkout {
+    store::BleWorkout {
+        source_file: format!("ble-{}", store::rfc3339_utc(start)),
+        started_at: store::rfc3339_utc(start),
+        duration_s: parsed.duration_s.max(1),
+        distance_m: parsed.distance_m,
+        avg_hr: parsed.avg_hr.filter(|h| (1..255).contains(h)),
+        max_hr: parsed.max_hr.filter(|h| (1..255).contains(h)),
+        avg_cadence: parsed.avg_cadence,
+        avg_stride_m: parsed.avg_stride_m,
+        calories: crate::routes::runs::estimate_calories(
+            parsed.distance_m,
+            parsed.duration_s,
+            parsed.avg_hr,
+        ),
+        treadmill: false,
+    }
+}
+
+fn treadmill_workout(run: &crate::routes::runs::ParsedTreadmillRun) -> store::BleWorkout {
+    store::BleWorkout {
+        source_file: format!("ble-{}", store::rfc3339_utc(run.start_epoch)),
+        started_at: store::rfc3339_utc(run.start_epoch),
+        duration_s: run.duration_s,
+        distance_m: run.distance_m,
+        avg_hr: run.avg_hr,
+        max_hr: run.max_hr,
+        avg_cadence: run.avg_cadence,
+        avg_stride_m: None,
+        calories: crate::routes::runs::estimate_calories(
+            run.distance_m,
+            run.duration_s,
+            run.avg_hr,
+        ),
+        treadmill: true,
+    }
+}
+
+/// Requests only have minute precision.
+const fn next_minute(ts: i64) -> i64 {
+    (ts.div_euclid(60) + 1) * 60
 }
 
 fn hex(bytes: &[u8]) -> String {

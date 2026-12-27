@@ -11,40 +11,6 @@ import '../models.dart';
 import 'body_pictures_widget.dart';
 import 'weight_input_dialog.dart';
 
-class HealthJournalEntry {
-  final int id;
-  String text;
-  final DateTime createdAt;
-
-  HealthJournalEntry({
-    required this.id,
-    required this.text,
-    required this.createdAt,
-  });
-}
-
-class CaffeineDose {
-  final int id;
-  final int mg;
-  final DateTime timestamp;
-
-  CaffeineDose({required this.id, required this.mg, required this.timestamp});
-}
-
-class AlcoholDrink {
-  final int id;
-  final double amountMl;
-  final double ethanolPercent;
-  final DateTime timestamp;
-
-  AlcoholDrink({
-    required this.id,
-    required this.amountMl,
-    required this.ethanolPercent,
-    required this.timestamp,
-  });
-}
-
 class _CaffeineInput {
   final int mg;
   final TimeOfDay time;
@@ -87,9 +53,8 @@ class _HealthScreenState extends State<HealthScreen> {
   List<WeightEntry>? _weights;
   String? _error;
   _Range _range = _Range.twoWeeks;
-  Map<DateTime, List<HealthJournalEntry>> _journalEntries = {};
-  Map<DateTime, List<CaffeineDose>> _caffeineDoses = {};
-  Map<DateTime, List<AlcoholDrink>> _alcoholDrinks = {};
+  List<HealthLogEntry> _log = [];
+  String? _logError;
 
   @override
   void initState() {
@@ -112,6 +77,7 @@ class _HealthScreenState extends State<HealthScreen> {
   }
 
   Future<void> _load() async {
+    _loadLog();
     try {
       final results = await Future.wait([
         api.listDailyHealth(),
@@ -119,7 +85,7 @@ class _HealthScreenState extends State<HealthScreen> {
       ]);
       if (mounted) {
         setState(() {
-          _days = results[0] as List<DailyHealth>;
+          _days = (results[0] as List<DailyHealth>).reversed.toList();
           _weights = results[1] as List<WeightEntry>;
           _error = null;
         });
@@ -129,12 +95,53 @@ class _HealthScreenState extends State<HealthScreen> {
     }
   }
 
+  Future<void> _loadLog() async {
+    try {
+      final log = await api.listHealthLog();
+      if (mounted) {
+        setState(() {
+          _log = log;
+          _logError = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _logError = 'Could not load the log: $e');
+    }
+  }
+
+  Future<void> _changeLog(Future<void> Function() change) async {
+    try {
+      await change();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Not saved: $e')));
+      }
+    }
+    await _loadLog();
+  }
+
+  /// Today's entries of one kind, oldest first.
+  List<HealthLogEntry> _loggedToday(String kind) {
+    final today = DateUtils.dateOnly(DateTime.now());
+    return _log
+        .where((e) => e.kind == kind && DateUtils.isSameDay(e.loggedAt, today))
+        .toList()
+      ..sort((a, b) => a.loggedAt.compareTo(b.loggedAt));
+  }
+
+  static DateTime _todayAt(TimeOfDay time) {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day, time.hour, time.minute);
+  }
+
   Future<void> _addWeight() async {
     final entered = await showWeightInputDialog(context);
     if (entered == null || !mounted) return;
     try {
       await api.createWeightEntry(weightKg: entered);
-      await _load();
+      healthDataVersion.value++;
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -215,7 +222,7 @@ class _HealthScreenState extends State<HealthScreen> {
   Future<void> _deleteWeight(WeightEntry entry) async {
     try {
       await api.deleteWeightEntry(entry.id);
-      _load();
+      healthDataVersion.value++;
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(
@@ -228,8 +235,7 @@ class _HealthScreenState extends State<HealthScreen> {
     final d = entry.measuredAt.toLocal();
     final dateStr =
         '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
-    double? newKg = entry.weightKg;
-    String? newDate = dateStr;
+    var newDate = dateStr;
     final kgCtrl = TextEditingController(
       text: entry.weightKg.toStringAsFixed(1),
     );
@@ -251,14 +257,31 @@ class _HealthScreenState extends State<HealthScreen> {
                 labelText: 'Body mass (kg)',
                 suffixText: 'kg',
               ),
-              onChanged: (v) => newKg = parseWeightKg(v),
             ),
             const SizedBox(height: 8),
             TextFormField(
               controller: dateCtrl,
-              keyboardType: TextInputType.datetime,
-              decoration: const InputDecoration(labelText: 'Date (YYYY-MM-DD)'),
-              onChanged: (v) => newDate = v.trim(),
+              readOnly: true,
+              decoration: const InputDecoration(
+                labelText: 'Date',
+                suffixIcon: Icon(Icons.calendar_today, size: 18),
+              ),
+              onTap: () async {
+                final current = DateTime.parse(newDate);
+                final first = DateTime(2000);
+                final today = DateUtils.dateOnly(DateTime.now());
+                final picked = await showDatePicker(
+                  context: ctx,
+                  initialDate: current,
+                  firstDate: current.isBefore(first) ? current : first,
+                  lastDate: current.isAfter(today) ? current : today,
+                );
+                if (picked == null) return;
+                newDate = DateUtils.dateOnly(
+                  picked,
+                ).toIso8601String().substring(0, 10);
+                dateCtrl.text = newDate;
+              },
             ),
           ],
         ),
@@ -287,15 +310,13 @@ class _HealthScreenState extends State<HealthScreen> {
       return;
     }
     try {
-      final measuredAt = newDate != null && newDate!.isNotEmpty
-          ? '${newDate!}T12:00:00Z'
-          : null;
+      final measuredAt = newDate == dateStr ? null : '${newDate}T12:00:00Z';
       await api.updateWeightEntry(
         entry.id,
         weightKg: parsedKg,
         measuredAt: measuredAt,
       );
-      _load();
+      healthDataVersion.value++;
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(
@@ -345,22 +366,13 @@ class _HealthScreenState extends State<HealthScreen> {
             onPressed: () {
               final text = textCtrl.text.trim();
               if (text.isEmpty) return;
-              setState(() {
-                final today = DateTime(
-                  DateTime.now().year,
-                  DateTime.now().month,
-                  DateTime.now().day,
-                );
-                _journalEntries.putIfAbsent(today, () => []);
-                _journalEntries[today]!.insert(
-                  0,
-                  HealthJournalEntry(
-                    id: DateTime.now().millisecondsSinceEpoch,
-                    text: text,
-                    createdAt: DateTime.now(),
-                  ),
-                );
-              });
+              _changeLog(
+                () => api.createHealthLogEntry(
+                  kind: 'journal',
+                  loggedAt: DateTime.now(),
+                  note: text,
+                ),
+              );
               Navigator.pop(ctx);
             },
             child: const Text('Save'),
@@ -371,12 +383,7 @@ class _HealthScreenState extends State<HealthScreen> {
   }
 
   Widget _buildJournalSection() {
-    // Get all entries sorted by date (newest first)
-    final allEntries = <HealthJournalEntry>[];
-    for (final entries in _journalEntries.values) {
-      allEntries.addAll(entries);
-    }
-    allEntries.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final allEntries = _log.where((e) => e.kind == 'journal').toList();
 
     return Padding(
       padding: const EdgeInsets.all(12),
@@ -401,7 +408,7 @@ class _HealthScreenState extends State<HealthScreen> {
           const SizedBox(height: 12),
           if (allEntries.isEmpty)
             Text(
-              'No journal entries yet',
+              _logError ?? 'No journal entries yet',
               style: Theme.of(context).textTheme.bodySmall,
             )
           else
@@ -419,24 +426,18 @@ class _HealthScreenState extends State<HealthScreen> {
                       vertical: 8,
                     ),
                     title: Text(
-                      entry.text,
+                      entry.note,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     subtitle: Text(
-                      _formatEntryDate(entry.createdAt),
+                      _formatEntryDate(entry.loggedAt),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                     trailing: IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () {
-                        setState(() {
-                          _journalEntries.values.toList().forEach(
-                            (entries) =>
-                                entries.removeWhere((e) => e.id == entry.id),
-                          );
-                        });
-                      },
+                      onPressed: () =>
+                          _changeLog(() => api.deleteHealthLogEntry(entry.id)),
                       tooltip: 'Delete',
                     ),
                     onTap: () => _editJournalEntry(entry),
@@ -449,8 +450,8 @@ class _HealthScreenState extends State<HealthScreen> {
     );
   }
 
-  void _editJournalEntry(HealthJournalEntry entry) {
-    final textCtrl = TextEditingController(text: entry.text);
+  void _editJournalEntry(HealthLogEntry entry) {
+    final textCtrl = TextEditingController(text: entry.note);
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -474,9 +475,7 @@ class _HealthScreenState extends State<HealthScreen> {
             onPressed: () {
               final text = textCtrl.text.trim();
               if (text.isNotEmpty) {
-                setState(() {
-                  entry.text = text;
-                });
+                _changeLog(() => api.updateHealthLogNote(entry.id, text));
               }
               Navigator.pop(ctx);
             },
@@ -514,30 +513,18 @@ class _HealthScreenState extends State<HealthScreen> {
       builder: (_) => const _CaffeineDialog(),
     );
     if (result == null) return;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final doseTime = today.add(
-      Duration(hours: result.time.hour, minutes: result.time.minute),
+    await _changeLog(
+      () => api.createHealthLogEntry(
+        kind: 'caffeine',
+        loggedAt: _todayAt(result.time),
+        amount: result.mg.toDouble(),
+      ),
     );
-
-    setState(() {
-      _caffeineDoses.putIfAbsent(today, () => []);
-      _caffeineDoses[today]!.add(
-        CaffeineDose(
-          id: DateTime.now().millisecondsSinceEpoch,
-          mg: result.mg,
-          timestamp: doseTime,
-        ),
-      );
-      _caffeineDoses[today]!.sort((a, b) => a.timestamp.compareTo(b.timestamp));
-    });
   }
 
   Widget _buildCaffeineSection() {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final doses = _caffeineDoses[today] ?? [];
-    final totalMg = doses.fold<int>(0, (sum, dose) => sum + dose.mg);
+    final doses = _loggedToday('caffeine');
+    final totalMg = doses.fold<double>(0, (sum, d) => sum + d.amount).round();
 
     return Padding(
       padding: const EdgeInsets.all(12),
@@ -580,7 +567,7 @@ class _HealthScreenState extends State<HealthScreen> {
               itemBuilder: (ctx, i) {
                 final dose = doses[i];
                 final doseTime =
-                    '${dose.timestamp.hour.toString().padLeft(2, '0')}:${dose.timestamp.minute.toString().padLeft(2, '0')}';
+                    '${dose.loggedAt.hour.toString().padLeft(2, '0')}:${dose.loggedAt.minute.toString().padLeft(2, '0')}';
                 return Card(
                   margin: const EdgeInsets.only(bottom: 8),
                   child: ListTile(
@@ -588,17 +575,12 @@ class _HealthScreenState extends State<HealthScreen> {
                       horizontal: 12,
                       vertical: 6,
                     ),
-                    title: Text('${dose.mg}mg'),
+                    title: Text('${dose.amount.round()}mg'),
                     subtitle: Text(doseTime),
                     trailing: IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () {
-                        setState(() {
-                          _caffeineDoses[today]?.removeWhere(
-                            (d) => d.id == dose.id,
-                          );
-                        });
-                      },
+                      onPressed: () =>
+                          _changeLog(() => api.deleteHealthLogEntry(dose.id)),
                       tooltip: 'Delete',
                     ),
                   ),
@@ -617,33 +599,21 @@ class _HealthScreenState extends State<HealthScreen> {
       builder: (_) => const _AlcoholDialog(),
     );
     if (result == null) return;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final drinkTime = today.add(
-      Duration(hours: result.time.hour, minutes: result.time.minute),
+    await _changeLog(
+      () => api.createHealthLogEntry(
+        kind: 'alcohol',
+        loggedAt: _todayAt(result.time),
+        amount: result.amountMl,
+        percent: result.ethanolPercent,
+      ),
     );
-
-    setState(() {
-      _alcoholDrinks.putIfAbsent(today, () => []);
-      _alcoholDrinks[today]!.add(
-        AlcoholDrink(
-          id: DateTime.now().millisecondsSinceEpoch,
-          amountMl: result.amountMl,
-          ethanolPercent: result.ethanolPercent,
-          timestamp: drinkTime,
-        ),
-      );
-      _alcoholDrinks[today]!.sort((a, b) => a.timestamp.compareTo(b.timestamp));
-    });
   }
 
   Widget _buildAlcoholSection() {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final drinks = _alcoholDrinks[today] ?? [];
+    final drinks = _loggedToday('alcohol');
     final totalEthanolMl = drinks.fold<double>(
       0,
-      (sum, drink) => sum + drink.amountMl * (drink.ethanolPercent / 100),
+      (sum, drink) => sum + drink.amount * (drink.percent / 100),
     );
 
     return Padding(
@@ -687,7 +657,7 @@ class _HealthScreenState extends State<HealthScreen> {
               itemBuilder: (ctx, i) {
                 final drink = drinks[i];
                 final drinkTime =
-                    '${drink.timestamp.hour.toString().padLeft(2, '0')}:${drink.timestamp.minute.toString().padLeft(2, '0')}';
+                    '${drink.loggedAt.hour.toString().padLeft(2, '0')}:${drink.loggedAt.minute.toString().padLeft(2, '0')}';
                 return Card(
                   margin: const EdgeInsets.only(bottom: 8),
                   child: ListTile(
@@ -696,18 +666,13 @@ class _HealthScreenState extends State<HealthScreen> {
                       vertical: 6,
                     ),
                     title: Text(
-                      '${drink.amountMl.toStringAsFixed(0)} ml · ${drink.ethanolPercent.toStringAsFixed(1)}%',
+                      '${drink.amount.toStringAsFixed(0)} ml · ${drink.percent.toStringAsFixed(1)}%',
                     ),
                     subtitle: Text(drinkTime),
                     trailing: IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () {
-                        setState(() {
-                          _alcoholDrinks[today]?.removeWhere(
-                            (d) => d.id == drink.id,
-                          );
-                        });
-                      },
+                      onPressed: () =>
+                          _changeLog(() => api.deleteHealthLogEntry(drink.id)),
                       tooltip: 'Delete',
                     ),
                   ),
@@ -1517,8 +1482,8 @@ class _AlcoholDialogState extends State<_AlcoholDialog> {
   }
 
   void _save() {
-    final amount = double.tryParse(_amountController.text.trim());
-    final percent = double.tryParse(_percentController.text.trim());
+    final amount = parseWeightKg(_amountController.text);
+    final percent = parseWeightKg(_percentController.text);
     if (amount == null || percent == null || amount <= 0 || percent <= 0) {
       setState(() => _error = 'Enter a valid amount and ethanol %');
       return;

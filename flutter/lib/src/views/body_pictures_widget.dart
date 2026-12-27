@@ -51,10 +51,7 @@ class _BodyPicturesSectionState extends State<BodyPicturesSection> {
       builder: (ctx) => PictureViewerDialog(
         picture: picture,
         allPictures: _pictures ?? [],
-        onDelete: () {
-          Navigator.pop(ctx);
-          _loadPictures();
-        },
+        onDelete: _loadPictures,
       ),
     );
   }
@@ -231,7 +228,7 @@ class _PictureCalendarState extends State<PictureCalendar> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Row(
-            children: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+            children: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
                 .map(
                   (d) => Expanded(
                     child: Center(

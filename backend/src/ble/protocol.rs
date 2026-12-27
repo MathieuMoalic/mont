@@ -65,6 +65,10 @@ pub enum RelayEvent {
         platform: Option<String>,
         #[serde(default)]
         app_version: Option<String>,
+        /// The phone's UTC offset; the watch follows the phone, which may be
+        /// in another timezone than the server.
+        #[serde(default)]
+        utc_offset_secs: Option<i32>,
         /// Non-empty for watch-control sessions (Wi-Fi hotspot / FTP): the
         /// actions to run after connecting, in order. The session skips the
         /// health-fetch pipeline entirely.

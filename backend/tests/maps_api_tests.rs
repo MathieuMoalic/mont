@@ -170,3 +170,37 @@ async fn maps_endpoints_require_auth() {
         401
     );
 }
+
+#[tokio::test]
+async fn create_job_checks_the_tile_list() {
+    let app = TestApp::spawn_custom(|cfg| {
+        cfg.mkgmap_jar = Some("/nonexistent/mkgmap.jar".into());
+    })
+    .await;
+    let tiles = |count: u32| {
+        (0..count)
+            .map(|i| format!("{}/{}", 1100 + i % 20, 600 + i / 20))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // A valid list gets as far as the missing jar.
+    for (list, status, message) in [
+        ("1137/694".to_string(), 400, "mkgmap.jar"),
+        (tiles(100), 400, "mkgmap.jar"),
+        (tiles(101), 422, "Too many tiles"),
+        ("1137/9999".to_string(), 422, "Invalid tile"),
+        (String::new(), 422, "No tiles"),
+    ] {
+        let res = app
+            .client
+            .post(app.url("/maps/jobs"))
+            .bearer_auth(&app.token)
+            .multipart(reqwest::multipart::Form::new().text("tiles", list))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+        let text = res.text().await.unwrap();
+        assert!(text.contains(message), "body: {text}");
+    }
+}

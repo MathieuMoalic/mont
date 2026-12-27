@@ -71,6 +71,22 @@ pub async fn sync_log_handler(
     }
 }
 
+/// `GET /ble/companion-config` — what the phone needs to log in to the watch
+/// by itself, for call alerts.
+pub async fn companion_config_handler(State(state): State<AppState>) -> Response {
+    if !state.config.ble_enabled {
+        return (StatusCode::NOT_FOUND, "BLE sync is disabled").into_response();
+    }
+    let Some(key) = state.config.ble_auth_key_bytes() else {
+        return (StatusCode::NOT_FOUND, "no watch auth key is configured").into_response();
+    };
+    Json(json!({
+        "mac": state.config.ble_watch_mac,
+        "auth_key": format!("{:032x}", u128::from_be_bytes(key)),
+    }))
+    .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SyncLogQuery {
     pub limit: Option<i64>,
