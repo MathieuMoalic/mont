@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mont/src/views/login_page.dart';
 
+final _signIn = find.byKey(const ValueKey('e2e-login-submit'));
+
 void main() {
   group('LoginPage', () {
     testWidgets('renders password field and login button', (tester) async {
       await tester.pumpWidget(const MaterialApp(home: LoginPage()));
       expect(find.byType(TextField), findsAtLeastNWidgets(1));
-      expect(find.byType(FilledButton), findsOneWidget);
+      expect(_signIn, findsOneWidget);
     });
 
     testWidgets('shows login title', (tester) async {
@@ -37,7 +39,7 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: LoginPage()));
 
       // Tap login without entering password
-      await tester.tap(find.byType(FilledButton));
+      await tester.tap(_signIn);
       await tester.pump();
 
       // Should not crash - error handling is done by the widget
@@ -46,7 +48,10 @@ void main() {
     testWidgets('login button has correct text', (tester) async {
       await tester.pumpWidget(const MaterialApp(home: LoginPage()));
 
-      expect(find.widgetWithText(FilledButton, 'Sign in'), findsOneWidget);
+      expect(
+        find.descendant(of: _signIn, matching: find.text('Sign in')),
+        findsOneWidget,
+      );
     });
 
     testWidgets('renders with Material design', (tester) async {
@@ -67,7 +72,7 @@ void main() {
     testWidgets('handles rapid button taps without crash', (tester) async {
       await tester.pumpWidget(const MaterialApp(home: LoginPage()));
 
-      final button = find.byType(FilledButton);
+      final button = _signIn;
 
       // Rapid taps should not crash
       await tester.tap(button);
