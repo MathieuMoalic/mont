@@ -5,7 +5,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ble::store, error::AppResult, models::AppState, pagination::Pagination};
+use crate::{
+    ble::store, error::AppResult, hr_zones, models::AppState, pagination::Pagination, vo2max,
+};
 
 // ── DB / response types ───────────────────────────────────────────────────────
 
@@ -47,6 +49,16 @@ pub struct RunDetail {
     pub weather_code: Option<i64>,
     pub calories: Option<i64>,
     pub treadmill: bool,
+    pub hr_zones: Option<RunHrZones>,
+    /// `[seconds since the start, heart rate]`, for a run without a track.
+    pub hr_samples: Vec<(i64, i64)>,
+}
+
+#[derive(Serialize)]
+pub struct RunHrZones {
+    #[serde(flatten)]
+    zones: hr_zones::Zones,
+    seconds: hr_zones::ZoneSeconds,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -109,7 +121,7 @@ fn parse_timestamp(s: &str) -> anyhow::Result<i64> {
     Ok(DateTime::parse_from_rfc3339(s)?.timestamp())
 }
 
-fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub(crate) fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     const R: f64 = 6_371_000.0;
     let dlat = (lat2 - lat1).to_radians();
     let dlon = (lon2 - lon1).to_radians();
@@ -474,6 +486,17 @@ pub async fn get_run(
         Vec::new()
     });
 
+    let hr = hr_zones::for_run(&state.pool, id).await?;
+    let hr_zones = hr_zones::Zones::load(&state.pool).await?.and_then(|zones| {
+        let seconds = hr.zone_seconds(&zones)?;
+        Some(RunHrZones { zones, seconds })
+    });
+    let hr_samples = if route.is_empty() {
+        hr.points
+    } else {
+        Vec::new()
+    };
+
     Ok(Json(RunDetail {
         id: row.id,
         started_at: row.started_at,
@@ -490,7 +513,48 @@ pub async fn get_run(
         weather_code: row.weather_code,
         calories: row.calories,
         treadmill: row.treadmill,
+        hr_zones,
+        hr_samples,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct ZonesQuery {
+    /// `YYYY-MM-DD`
+    since: String,
+}
+
+#[derive(Serialize)]
+pub struct ZonesResponse {
+    #[serde(flatten)]
+    zones: Option<hr_zones::Zones>,
+    runs: Vec<hr_zones::RunZones>,
+}
+
+/// `GET /runs/zones?since=YYYY-MM-DD`: time in each heart rate zone per run.
+///
+/// # Errors
+/// Returns `BAD_REQUEST` for an invalid date, or a database error.
+pub async fn zones(
+    State(state): State<AppState>,
+    Query(query): Query<ZonesQuery>,
+) -> AppResult<Json<ZonesResponse>> {
+    chrono::NaiveDate::parse_from_str(&query.since, "%Y-%m-%d")
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid since".to_string()))?;
+    let zones = hr_zones::Zones::load(&state.pool).await?;
+    let runs = match &zones {
+        Some(zones) => hr_zones::since(&state.pool, &query.since, zones).await?,
+        None => Vec::new(),
+    };
+    Ok(Json(ZonesResponse { zones, runs }))
+}
+
+/// `GET /runs/vo2max`: the `VO₂max` estimated from each run's fastest stretch.
+///
+/// # Errors
+/// Propagates database errors.
+pub async fn vo2max(State(state): State<AppState>) -> AppResult<Json<Vec<vo2max::RunVo2max>>> {
+    Ok(Json(vo2max::all(&state.pool).await?))
 }
 
 fn build_gpx(started_at: &str, route: &[RoutePoint]) -> String {
@@ -683,6 +747,8 @@ pub struct ParsedTreadmillRun {
     pub avg_hr: Option<i64>,
     pub max_hr: Option<i64>,
     pub avg_cadence: Option<i64>,
+    /// `(seconds since the start, heart rate)`
+    pub hr_samples: Vec<(i64, i64)>,
 }
 
 /// First and last checkpoint (unix seconds) in a raw-details payload, whatever
@@ -721,7 +787,8 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     let mut fallback_dist_m = 0i64;
     let mut pace_dist_mm = 0i64;
     let mut cadences: Vec<i64> = Vec::new();
-    let mut hrs: Vec<i64> = Vec::new();
+    // (absolute ms, heart rate)
+    let mut hrs: Vec<(i64, i64)> = Vec::new();
     // TLV 4 pause-state markers (absolute ms, code).
     let mut markers: Vec<(i64, u8)> = Vec::new();
 
@@ -785,8 +852,10 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
                 if let Some(ckpt) = ckpt_ts_ms {
                     let abs = ckpt + off_ms;
                     last_abs_ms = Some(last_abs_ms.map_or(abs, |prev: i64| prev.max(abs)));
+                    if (1..255).contains(&slice[2]) {
+                        hrs.push((abs, i64::from(slice[2])));
+                    }
                 }
-                hrs.push(i64::from(slice[2]));
             }
             _ => {}
         }
@@ -819,9 +888,9 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
     let avg_hr = if hrs.is_empty() {
         None
     } else {
-        Some(hrs.iter().sum::<i64>() / i64::try_from(hrs.len()).unwrap_or(1))
+        Some(hrs.iter().map(|(_, hr)| hr).sum::<i64>() / i64::try_from(hrs.len()).unwrap_or(1))
     };
-    let max_hr = hrs.iter().max().copied();
+    let max_hr = hrs.iter().map(|(_, hr)| *hr).max();
     let avg_cadence = if cadences.is_empty() {
         None
     } else {
@@ -836,6 +905,10 @@ pub fn parse_zeppos_treadmill_details_bin(data: &[u8]) -> Option<ParsedTreadmill
         avg_hr,
         max_hr,
         avg_cadence,
+        hr_samples: hrs
+            .into_iter()
+            .map(|(at, hr)| ((at - first_ts).div_euclid(1000), hr))
+            .collect(),
     })
 }
 

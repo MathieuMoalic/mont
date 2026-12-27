@@ -11,6 +11,7 @@ import '../lap_splits.dart';
 import '../models.dart';
 import '../platform/file_saver.dart' show saveFile;
 import '../watch_map_upload.dart';
+import 'hr_zones_card.dart';
 import 'settings_screen.dart';
 import 'watch_maps_screen.dart';
 
@@ -188,7 +189,7 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
                       label: const Text('Treadmill'),
                     ),
                   ),
-                const Text('No route data'),
+                if (!run.treadmill) const Text('No route data'),
               ],
             ),
           )
@@ -300,6 +301,12 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
                       _statsWrap(run),
                       const Divider(height: 8),
                       if (_hasHr(run)) _hrChart(context, run),
+                      if (run.hrSamples.isNotEmpty) _hrOverTimeChart(run),
+                      if (run.hrZones != null)
+                        HrZonesCard(
+                          zones: run.hrZones!,
+                          seconds: run.zoneSeconds,
+                        ),
                       if (_hasPace(run)) _paceChart(context, run),
                       if (_hasEle(run)) _eleChart(context, run),
                       if (_hasCad(run)) _cadChart(context, run),
@@ -318,8 +325,14 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
             children: [
               _statsWrap(run),
               const Divider(height: 8),
-              SizedBox(height: 240, child: _mapWidget(interactive: false)),
+              SizedBox(
+                height: run.route.isEmpty ? 72 : 240,
+                child: _mapWidget(interactive: false),
+              ),
               if (_hasHr(run)) _hrChart(context, run),
+              if (run.hrSamples.isNotEmpty) _hrOverTimeChart(run),
+              if (run.hrZones != null)
+                HrZonesCard(zones: run.hrZones!, seconds: run.zoneSeconds),
               if (_hasPace(run)) _paceChart(context, run),
               if (_hasEle(run)) _eleChart(context, run),
               if (_hasCad(run)) _cadChart(context, run),
@@ -414,6 +427,16 @@ class _RunDetailScreenState extends State<RunDetailScreen> {
       bottomLabel: _fmtKm,
     );
   }
+
+  Widget _hrOverTimeChart(RunDetail run) => _chartCard(
+    title: 'Heart rate (bpm)',
+    color: Colors.red,
+    spots: _smooth([
+      for (final (t, hr) in run.hrSamples) FlSpot(t / 60, hr.toDouble()),
+    ], _smoothing),
+    leftLabel: (v) => v.round().toString(),
+    bottomLabel: (v) => '${v.round()} min',
+  );
 
   Widget _paceChart(BuildContext context, RunDetail run) {
     final pts = run.route.where((p) => p.t != null).toList();

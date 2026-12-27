@@ -10,7 +10,7 @@ async fn profile_is_saved_and_takes_the_latest_weight() {
     let empty: Value = app.get("/profile").await.json().await.unwrap();
     assert_eq!(
         empty,
-        json!({"birth_date":null,"height_cm":null,"sex":null,"weight_kg":null})
+        json!({"birth_date":null,"height_cm":null,"sex":null,"max_hr":null,"zone_limits":null,"weight_kg":null})
     );
 
     // As text, "2026-01-02T08…" sorts after "2026-01-02 21…".
@@ -25,12 +25,12 @@ async fn profile_is_saved_and_takes_the_latest_weight() {
             .await
             .unwrap();
     }
-    let body = json!({"birth_date":"1985-12-31","height_cm":183,"sex":"male"});
+    let body = json!({"birth_date":"1985-12-31","height_cm":183,"sex":"male","max_hr":192,"zone_limits":[115,140,155,172]});
     assert_eq!(app.put("/profile", body).await.status(), 204);
     let saved: Value = app.get("/profile").await.json().await.unwrap();
     assert_eq!(
         saved,
-        json!({"birth_date":"1985-12-31","height_cm":183,"sex":"male","weight_kg":71.5})
+        json!({"birth_date":"1985-12-31","height_cm":183,"sex":"male","max_hr":192,"zone_limits":[115,140,155,172],"weight_kg":71.5})
     );
 
     let sent = user_info::encode(&Profile::load(&app.pool).await.unwrap());
@@ -43,6 +43,9 @@ async fn implausible_profiles_are_rejected() {
     let app = TestApp::spawn().await;
     for body in [
         json!({"height_cm":18}),
+        json!({"max_hr":300}),
+        json!({"zone_limits":[120,120,150,170]}),
+        json!({"zone_limits":[120,130,150,190],"max_hr":190}),
         json!({"sex":"unknown"}),
         json!({"birth_date":"1885-01-01"}),
         json!({"birth_date":"2999-01-01"}),

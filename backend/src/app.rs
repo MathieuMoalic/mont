@@ -90,6 +90,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ble/debug", get(ble::debug_handler))
         .route("/ble/sync-log", get(ble::sync_log_handler))
         .route("/health/daily", get(health::list_daily_health))
+        .route("/health/sleep", get(health::list_sleep))
         .route("/health/morning", get(health::morning))
         .route(
             "/health/log",
@@ -203,6 +204,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/runs", get(runs::list_runs).delete(runs::delete_all_runs))
         .route("/runs/prs", get(runs::personal_records))
         .route("/runs/import", post(runs::import_run))
+        .route("/runs/vo2max", get(runs::vo2max))
+        .route("/runs/zones", get(runs::zones))
         .route("/runs/heatmap", get(runs::heatmap))
         .route("/runs/{id}/gpx", get(runs::export_gpx))
         .route("/maps/ready", get(maps::ready))

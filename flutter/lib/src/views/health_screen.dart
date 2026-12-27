@@ -9,6 +9,7 @@ import '../change_signals.dart';
 import 'sync_button.dart';
 import '../models.dart';
 import 'body_pictures_widget.dart';
+import 'sleep_section.dart';
 import 'weight_input_dialog.dart';
 
 class _CaffeineInput {
@@ -51,6 +52,7 @@ class HealthScreen extends StatefulWidget {
 class _HealthScreenState extends State<HealthScreen> {
   List<DailyHealth>? _days;
   List<WeightEntry>? _weights;
+  List<SleepNight> _nights = [];
   String? _error;
   _Range _range = _Range.twoWeeks;
   List<HealthLogEntry> _log = [];
@@ -82,11 +84,13 @@ class _HealthScreenState extends State<HealthScreen> {
       final results = await Future.wait([
         api.listDailyHealth(),
         api.listWeight(),
+        api.listSleep(),
       ]);
       if (mounted) {
         setState(() {
           _days = (results[0] as List<DailyHealth>).reversed.toList();
           _weights = results[1] as List<WeightEntry>;
+          _nights = (results[2] as List<SleepNight>).reversed.toList();
           _error = null;
         });
       }
@@ -325,13 +329,21 @@ class _HealthScreenState extends State<HealthScreen> {
     }
   }
 
-  List<DailyHealth> get _filteredDays {
-    final all = _days ?? [];
-    if (_range.days == 0 || all.isEmpty) return all;
+  /// First date of the range (`YYYY-MM-DD`), empty when it has no limit.
+  String get _firstDate {
+    if (_range.days == 0) return '';
     final cutoff = DateTime.now().subtract(Duration(days: _range.days));
-    final cutStr =
-        '${cutoff.year}-${cutoff.month.toString().padLeft(2, '0')}-${cutoff.day.toString().padLeft(2, '0')}';
-    return all.where((d) => d.date.compareTo(cutStr) >= 0).toList();
+    return '${cutoff.year}-${cutoff.month.toString().padLeft(2, '0')}-${cutoff.day.toString().padLeft(2, '0')}';
+  }
+
+  List<DailyHealth> get _filteredDays {
+    final first = _firstDate;
+    return (_days ?? []).where((d) => d.date.compareTo(first) >= 0).toList();
+  }
+
+  List<SleepNight> get _filteredNights {
+    final first = _firstDate;
+    return _nights.where((n) => n.dateText.compareTo(first) >= 0).toList();
   }
 
   List<WeightEntry> get _filteredWeights {
@@ -701,6 +713,7 @@ class _HealthScreenState extends State<HealthScreen> {
   Widget _buildContent() {
     final days = _filteredDays;
     final weights = _filteredWeights;
+    final nights = _filteredNights;
     return CustomScrollView(
       slivers: [
         SliverAppBar(
@@ -715,6 +728,14 @@ class _HealthScreenState extends State<HealthScreen> {
         SliverToBoxAdapter(child: _buildAlcoholSection()),
         SliverToBoxAdapter(
           child: BodyPicturesSection(onAdd: _captureBodyPicture),
+        ),
+        SliverToBoxAdapter(
+          child: SleepSection(
+            nights: nights,
+            onDetails: () => _showSheet('Sleep', [
+              for (final n in nights.reversed) SleepNightTile(night: n),
+            ]),
+          ),
         ),
         SliverToBoxAdapter(child: _buildStepsChart(days)),
         SliverToBoxAdapter(child: _buildHrChart(days)),

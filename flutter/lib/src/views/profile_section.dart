@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../api.dart' as api;
 import '../change_signals.dart';
+import '../hr_zones.dart';
 import '../models.dart';
+import 'hr_zones_card.dart';
 
 /// Settings section for the wearer's profile, which the server sends to the
 /// watch at every sync.
@@ -84,9 +86,38 @@ class _ProfileSectionState extends State<ProfileSection> {
   Future<void> _editHeight(WatchProfile profile) async {
     final height = await showDialog<int>(
       context: context,
-      builder: (_) => _HeightDialog(initial: profile.heightCm),
+      builder: (_) => _NumberDialog(
+        title: 'Height',
+        unit: 'cm',
+        min: 50,
+        max: 250,
+        initial: profile.heightCm,
+      ),
     );
     if (height != null) await _save((p) => p.copyWith(heightCm: height));
+  }
+
+  Future<void> _editMaxHr(WatchProfile profile) async {
+    final maxHr = await showDialog<int>(
+      context: context,
+      builder: (_) => _NumberDialog(
+        title: 'Maximum heart rate',
+        unit: 'bpm',
+        min: 120,
+        max: 230,
+        initial: profile.maxHr,
+      ),
+    );
+    if (maxHr != null) await _save((p) => p.copyWith(maxHr: maxHr));
+  }
+
+  Future<void> _editZones(WatchProfile profile) async {
+    final result = await showDialog<({List<int>? limits})>(
+      context: context,
+      builder: (_) =>
+          _ZonesDialog(initial: profile.zoneLimits, maxHr: profile.maxHr),
+    );
+    if (result != null) await _save((p) => p.withZoneLimits(result.limits));
   }
 
   Future<void> _editSex(WatchProfile profile) async {
@@ -115,6 +146,10 @@ class _ProfileSectionState extends State<ProfileSection> {
 
   List<Widget> _fields(WatchProfile profile) {
     final weight = profile.weightKg;
+    final maxHr = profile.maxHr;
+    final limits =
+        profile.zoneLimits ??
+        (maxHr == null ? null : HrZones.defaultLimits(maxHr));
     return [
       ListTile(
         contentPadding: EdgeInsets.zero,
@@ -147,6 +182,28 @@ class _ProfileSectionState extends State<ProfileSection> {
         trailing: _value(
           weight == null ? null : '${weight.toStringAsFixed(1)} kg',
         ),
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.favorite_outline),
+        title: const Text('Maximum heart rate'),
+        subtitle: const Text('For your running zones'),
+        trailing: _value(profile.maxHr == null ? null : '${profile.maxHr} bpm'),
+        onTap: () => _editMaxHr(profile),
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.bar_chart),
+        title: const Text('Heart rate zones'),
+        subtitle: Text(
+          limits == null
+              ? 'Shares of your maximum heart rate'
+              : [
+                  for (final (i, hr) in limits.indexed) 'Z${i + 2} from $hr',
+                ].join(' · '),
+        ),
+        trailing: _value(profile.zoneLimits == null ? 'Default' : 'Custom'),
+        onTap: () => _editZones(profile),
       ),
     ];
   }
@@ -181,40 +238,151 @@ class _ProfileSectionState extends State<ProfileSection> {
   }
 }
 
-class _HeightDialog extends StatefulWidget {
+class _NumberDialog extends StatefulWidget {
+  final String title;
+  final String unit;
+  final int min;
+  final int max;
   final int? initial;
 
-  const _HeightDialog({this.initial});
+  const _NumberDialog({
+    required this.title,
+    required this.unit,
+    required this.min,
+    required this.max,
+    this.initial,
+  });
 
   @override
-  State<_HeightDialog> createState() => _HeightDialogState();
+  State<_NumberDialog> createState() => _NumberDialogState();
 }
 
-class _HeightDialogState extends State<_HeightDialog> {
+class _NumberDialogState extends State<_NumberDialog> {
   late String _text = widget.initial?.toString() ?? '';
   String? _error;
 
   void _submit() {
-    final height = int.tryParse(_text.trim());
-    if (height == null || height < 50 || height > 250) {
-      setState(() => _error = 'Enter a height between 50 and 250 cm');
+    final value = int.tryParse(_text.trim());
+    if (value == null || value < widget.min || value > widget.max) {
+      setState(
+        () => _error = 'Between ${widget.min} and ${widget.max} ${widget.unit}',
+      );
       return;
     }
-    Navigator.pop(context, height);
+    Navigator.pop(context, value);
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Height'),
+    title: Text(widget.title),
     content: TextFormField(
       initialValue: _text,
       autofocus: true,
       keyboardType: TextInputType.number,
-      decoration: InputDecoration(suffixText: 'cm', errorText: _error),
+      decoration: InputDecoration(suffixText: widget.unit, errorText: _error),
       onChanged: (v) => _text = v,
       onFieldSubmitted: (_) => _submit(),
     ),
     actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('Save')),
+    ],
+  );
+}
+
+class _ZonesDialog extends StatefulWidget {
+  final List<int>? initial;
+  final int? maxHr;
+
+  const _ZonesDialog({this.initial, this.maxHr});
+
+  @override
+  State<_ZonesDialog> createState() => _ZonesDialogState();
+}
+
+class _ZonesDialogState extends State<_ZonesDialog> {
+  late final List<TextEditingController> _fields = [
+    for (var i = 0; i < 4; i++) TextEditingController(text: _initial(i)),
+  ];
+  String? _error;
+
+  String _initial(int i) {
+    final maxHr = widget.maxHr;
+    final limits =
+        widget.initial ?? (maxHr == null ? null : HrZones.defaultLimits(maxHr));
+    return limits == null ? '' : '${limits[i]}';
+  }
+
+  @override
+  void dispose() {
+    for (final field in _fields) {
+      field.dispose();
+    }
+    super.dispose();
+  }
+
+  void _submit() {
+    final limits = [for (final f in _fields) int.tryParse(f.text.trim()) ?? 0];
+    final all = [59, ...limits, widget.maxHr ?? 230];
+    for (var i = 1; i < all.length; i++) {
+      if (all[i] <= all[i - 1]) {
+        setState(
+          () => _error =
+              'Each must be higher than the one before, '
+              'from 60 to below ${all.last} bpm',
+        );
+        return;
+      }
+    }
+    Navigator.pop(context, (limits: limits));
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Heart rate zones'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Each zone starts at (bpm)'),
+        const SizedBox(height: 12),
+        Row(
+          spacing: 12,
+          children: [
+            for (final (i, field) in _fields.indexed)
+              Expanded(
+                child: Column(
+                  children: [
+                    HrZoneLabel(zone: i + 1),
+                    TextField(
+                      controller: field,
+                      keyboardType: TextInputType.number,
+                      textAlign: TextAlign.center,
+                      onSubmitted: (_) => _submit(),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            _error!,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        ],
+      ],
+    ),
+    actions: [
+      if (widget.initial != null)
+        TextButton(
+          onPressed: () => Navigator.pop(context, (limits: null)),
+          child: const Text('Use defaults'),
+        ),
       TextButton(
         onPressed: () => Navigator.pop(context),
         child: const Text('Cancel'),

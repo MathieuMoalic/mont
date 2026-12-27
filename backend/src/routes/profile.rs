@@ -4,7 +4,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
-use crate::{error::AppResult, models::AppState, profile::Profile};
+use crate::{error::AppResult, hr_zones::ZoneLimits, models::AppState, profile::Profile};
 
 #[derive(Deserialize)]
 pub struct UpdateProfile {
@@ -12,6 +12,8 @@ pub struct UpdateProfile {
     pub birth_date: Option<String>,
     pub height_cm: Option<i64>,
     pub sex: Option<String>,
+    pub max_hr: Option<i64>,
+    pub zone_limits: Option<ZoneLimits>,
 }
 
 /// # Errors
@@ -42,6 +44,12 @@ pub async fn update_profile(
         .is_some_and(|s| !["male", "female", "other"].contains(&s))
     {
         "sex must be male, female or other"
+    } else if body.max_hr.is_some_and(|hr| !(120..=230).contains(&hr)) {
+        "max_hr must be between 120 and 230"
+    } else if body.zone_limits.is_some_and(|z| {
+        z[0] < 60 || z[3] >= body.max_hr.unwrap_or(230) || !z.is_sorted_by(|a, b| a < b)
+    }) {
+        "zone limits must increase, from 60 to below the maximum heart rate"
     } else {
         ""
     };
@@ -52,6 +60,8 @@ pub async fn update_profile(
         birth_date: birth_date.map(|d| d.to_string()),
         height_cm: body.height_cm,
         sex: body.sex,
+        max_hr: body.max_hr,
+        zone_limits: body.zone_limits.map(sqlx::types::Json),
         weight_kg: None,
     }
     .save(&state.pool)

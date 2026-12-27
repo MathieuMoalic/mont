@@ -1164,6 +1164,7 @@ async fn ble_relay_full_connect_init_before_fetch() {
     })
     .await;
 
+    app.put("/profile", json!({"max_hr":195})).await;
     let (mut ws, _resp) = connect_async(
         format!("{}/ble/ws?token={}", app.base_url, app.token).replacen("http", "ws", 1),
     )
@@ -1249,7 +1250,9 @@ async fn ble_relay_full_connect_init_before_fetch() {
     // chunks at MTU 23 — recv_chunked_write assembles it; do NOT interleave
     // other notifications until it returns.
     let mut handle = 5u8;
-    let list_payload = [0x04u8, 0x02, 0x00, 0x17, 0x00, 0x01, 0x00, 0x4b, 0x00];
+    let list_payload = [
+        0x04u8, 0x03, 0x00, 0x17, 0x00, 0x01, 0x4b, 0x00, 0x00, 0x0a, 0x00, 0x01,
+    ];
     let (ep, payload) = recv_chunked_write(&mut ws).await;
     assert_eq!((ep, payload.clone()), (0x0000, vec![0x03]));
     handle += 1;
@@ -1330,6 +1333,16 @@ async fn ble_relay_full_connect_init_before_fetch() {
     // empties and the session settles.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut dec = ChunkedDecoder::new();
+    dec.set_session_key(session_key);
+
+    // The watch still has its own heart rate zones.
+    handle += 1;
+    let watch_zones = [
+        4, 1, 9, 1, 1, 1, 5, 2, 6, 80, 0, 100, 0, 120, 0, 140, 0, 160, 0, 180, 0, 6, 6, 30, 0, 220,
+        0,
+    ];
+    send_chunked_notify(&mut ws, 0x000a, &watch_zones, handle).await;
+    let mut zone_writes = Vec::new();
     while tokio::time::Instant::now() < deadline {
         let cmd = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
         let Ok(Some(Ok(WsMessage::Text(text)))) = cmd else {
@@ -1347,9 +1360,12 @@ async fn ble_relay_full_connect_init_before_fetch() {
         let data = base64::engine::general_purpose::STANDARD
             .decode(cmd["data"].as_str().expect("data"))
             .expect("base64 data");
-        if let Ok(Some(msg)) = dec.decode(&data)
-            && msg.endpoint == 0x004b
-        {
+        let Ok(Some(msg)) = dec.decode(&data) else {
+            continue;
+        };
+        if msg.endpoint == 0x000a {
+            zone_writes.push(msg.payload);
+        } else if msg.endpoint == 0x004b {
             match msg.payload.first() {
                 Some(0x01) => {
                     // fetch request -> no data
@@ -1371,6 +1387,13 @@ async fn ble_relay_full_connect_init_before_fetch() {
             }
         }
     }
+
+    assert_eq!(
+        zone_writes,
+        [[
+            5, 9, 1, 0, 1, 5, 2, 6, 97, 0, 117, 0, 137, 0, 156, 0, 176, 0, 195, 0
+        ]]
+    );
 
     // settle -> session ends. The shutdown frame (or the server closing the
     // socket after it) is the expected outcome; anything else fails.

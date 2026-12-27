@@ -29,6 +29,8 @@ use crate::ble::protocol::{
 use crate::ble::recorder::{FrameDir, SessionRecorder};
 use crate::ble::store;
 use crate::ble::user_info;
+use crate::ble::zone_config::{self, CONFIG_ENDPOINT, ConfigReply};
+use crate::hr_zones::Zones;
 use crate::models::AppState;
 use crate::profile::Profile;
 
@@ -157,6 +159,9 @@ struct Session {
     controls_auth: Option<ControlsAuth>,
     /// Watch-advertised per-endpoint encryption (service list on `0x0000`).
     service_encrypted: std::collections::HashMap<u16, bool>,
+    /// `None` when the watch has no settings service.
+    zone_config_encrypted: Option<bool>,
+    zones_sent: bool,
     /// Hold mode: keep the BLE link alive while the user transfers files
     /// (the watch drops the hotspot when the link goes down).
     hold_controls: bool,
@@ -260,6 +265,8 @@ pub async fn run_session(mut socket: WebSocket, state: AppState, source: String)
         control_results: Vec::new(),
         controls_auth: None,
         service_encrypted: std::collections::HashMap::new(),
+        zone_config_encrypted: None,
+        zones_sent: false,
         hold_controls: false,
         controls_held: false,
         hold_deadline: None,
@@ -677,6 +684,10 @@ impl Session {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         );
+                        self.zone_config_encrypted = services
+                            .iter()
+                            .find(|(ep, _)| *ep == CONFIG_ENDPOINT)
+                            .map(|(_, enc)| *enc == 1);
                         if !self.control_actions.is_empty() {
                             // Controls mode: follow the watch's per-endpoint
                             // encryption advertisement (GB `setEncrypted`).
@@ -692,6 +703,8 @@ impl Session {
                     return self.handle_ft_chunked(&msg.payload).await;
                 } else if msg.endpoint == WIFI_ENDPOINT || msg.endpoint == FTP_ENDPOINT {
                     return self.handle_control_reply(msg.endpoint, &msg.payload).await;
+                } else if msg.endpoint == CONFIG_ENDPOINT {
+                    self.handle_zone_config(&msg.payload).await;
                 } else if msg.endpoint == 0x004b {
                     return self.handle_fetch_control(&msg.payload).await;
                 } else {
@@ -793,6 +806,64 @@ impl Session {
                 tracing::error!("BLE session: user-info encrypt failed: {e}");
             }
         }
+    }
+
+    async fn send_zone_config(&mut self, payload: &[u8]) {
+        let Some(encrypted) = self.zone_config_encrypted else {
+            return;
+        };
+        let frames = if encrypted {
+            match self.encoder.encode_encrypted(CONFIG_ENDPOINT, payload) {
+                Ok(frames) => frames,
+                Err(e) => {
+                    tracing::error!("BLE session: heart rate zones encrypt failed: {e}");
+                    return;
+                }
+            }
+        } else {
+            self.encoder.encode(CONFIG_ENDPOINT, payload)
+        };
+        for frame in frames {
+            self.send_write(CHUNKED_WRITE_CHAR, frame, true).await;
+        }
+    }
+
+    /// Give the watch the user's zones when it has others.
+    async fn handle_zone_config(&mut self, payload: &[u8]) {
+        let (current, range) = match zone_config::parse(payload) {
+            Some(ConfigReply::Zones { edges, range }) => (edges, range),
+            Some(ConfigReply::Ack(status)) => {
+                tracing::info!("BLE session: heart rate zones answered with status {status}");
+                // Read back what the watch made of them.
+                self.send_zone_config(&zone_config::request()).await;
+                return;
+            }
+            None => {
+                tracing::warn!("BLE session: unknown settings reply {}", hex(payload));
+                return;
+            }
+        };
+        tracing::info!("BLE session: watch heart rate zones {current:?}, accepts {range:?}");
+        let zones = match Zones::load(&self.state.pool).await {
+            Ok(zones) => zones,
+            Err(e) => {
+                tracing::error!("BLE session: cannot load the heart rate zones: {e}");
+                return;
+            }
+        };
+        let Some(wanted) = zones.and_then(|zones| zone_config::edges(&zones, range)) else {
+            return;
+        };
+        if wanted == current {
+            return;
+        }
+        if self.zones_sent {
+            tracing::warn!("BLE session: the watch did not take the heart rate zones {wanted:?}");
+            return;
+        }
+        self.zones_sent = true;
+        tracing::info!("BLE session: sending heart rate zones {wanted:?}");
+        self.send_zone_config(&zone_config::set(&wanted)).await;
     }
 
     async fn handle_cmd_result(&mut self, id: u64, ok: bool, error: Option<String>) -> bool {
@@ -1070,6 +1141,7 @@ impl Session {
                     // the encrypted user-info; then fetches proceed as usual.
                     self.init_handshake = false;
                     self.send_user_info_encrypted().await;
+                    self.send_zone_config(&zone_config::request()).await;
                     self.start_fetch_phase().await;
                     return true;
                 }
@@ -1699,6 +1771,7 @@ impl Session {
     /// ack byte: only a stored workout may be dropped by the watch.
     async fn store_workout_details(&mut self, payload: &[u8]) -> Result<u8, String> {
         let gps = crate::routes::runs::parse_zeppos_raw_details_bin(payload);
+        let mut hr_samples = Vec::new();
         let (workout, start, end) = if let Some(parsed) = &gps {
             // The TIMESTAMP TLV is the moment the watch WROTE the details
             // record — the workout's end. GPS-track offsets run 0..last_t from
@@ -1715,11 +1788,9 @@ impl Session {
             crate::routes::runs::parse_zeppos_treadmill_details_bin(payload)
         {
             let start = treadmill.start_epoch;
-            (
-                treadmill_workout(&treadmill),
-                start,
-                start + treadmill.wall_span_s,
-            )
+            let workout = treadmill_workout(&treadmill);
+            hr_samples = treadmill.hr_samples;
+            (workout, start, start + treadmill.wall_span_s)
         } else {
             return self.skip_unsupported_workout(payload).await;
         };
@@ -1748,6 +1819,9 @@ impl Session {
             }
             tracing::info!("BLE session: imported {}", workout.source_file);
         }
+        store::add_run_hr(&self.state.pool, &workout.source_file, &hr_samples)
+            .await
+            .map_err(|e| e.to_string())?;
         self.fetch_results.push(json!({
             "type": FetchType::SportsDetails.id(),
             "status": if known { "duplicate" } else { "ok" },

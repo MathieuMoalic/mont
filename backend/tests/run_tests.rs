@@ -439,6 +439,9 @@ fn treadmill_details_payload_decodes() {
     let hr = parsed.avg_hr.expect("avg hr");
     assert!((135..=150).contains(&hr), "avg hr {hr}");
     assert_eq!(parsed.max_hr, Some(165), "max hr");
+    assert_eq!(parsed.hr_samples.len(), 3015);
+    let (first, last) = (parsed.hr_samples[0], parsed.hr_samples[3014]);
+    assert!(first.0 < 30 && (3000..=3060).contains(&last.0));
 }
 
 // ── TLV 4 pause markers ──────────────────────────────────────────────────────

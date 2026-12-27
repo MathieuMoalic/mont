@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import './platform/kv_store.dart' as kv;
 import './map_tiles.dart';
+import './hr_zones.dart';
 import './models.dart';
 
 const String _envBaseUrl = String.fromEnvironment(
@@ -1110,6 +1111,25 @@ Future<RunDetail> getRun(int id) async {
   return RunDetail.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
 }
 
+Future<List<RunVo2max>> getRunVo2max() async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/runs/vo2max'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return (jsonDecode(res.body) as List)
+      .map((e) => RunVo2max.fromJson(e as Map<String, dynamic>))
+      .toList();
+}
+
+/// Heart rate zones of the runs since `since` (`YYYY-MM-DD`).
+Future<RunZones> getRunZones(String since) async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/runs/zones?since=$since'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return RunZones.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+}
+
 Future<RunSummary> importGpx(List<int> bytes, String filename) async {
   final token = _authToken;
   if (token == null) throw Exception('Not authenticated');
@@ -1210,6 +1230,16 @@ Future<List<DailyHealth>> listDailyHealth() async {
   if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
   return (jsonDecode(res.body) as List)
       .map((e) => DailyHealth.fromJson(e as Map<String, dynamic>))
+      .toList();
+}
+
+Future<List<SleepNight>> listSleep() async {
+  final res = await _handleUnauthorized(
+    () => http.get(_u('/health/sleep?limit=500'), headers: _headers()),
+  );
+  if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+  return (jsonDecode(res.body) as List)
+      .map((e) => SleepNight.fromJson(e as Map<String, dynamic>))
       .toList();
 }
 

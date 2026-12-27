@@ -18,3 +18,4 @@ pub mod recorder;
 pub mod store;
 pub mod user_info;
 pub mod workout;
+pub mod zone_config;

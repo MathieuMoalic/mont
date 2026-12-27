@@ -4,7 +4,10 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
 import '../api.dart' as api;
+import '../hr_zones.dart';
 import '../models.dart';
+import '../theme.dart';
+import 'hr_zones_card.dart';
 import 'run_detail_screen.dart';
 
 class RunStatsScreen extends StatefulWidget {
@@ -17,6 +20,8 @@ class RunStatsScreen extends StatefulWidget {
 class _RunStatsScreenState extends State<RunStatsScreen> {
   List<RunSummary> _runs = [];
   List<PersonalRecord> _prs = [];
+  RunZones _zones = const RunZones();
+  List<RunVo2max> _vo2max = [];
   bool _loading = true;
 
   // Only include valid runs in stats computations
@@ -33,6 +38,8 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
       final results = await Future.wait([
         api.listRuns(),
         api.getPersonalRecords(),
+        _loadZones(),
+        _loadVo2max(),
       ]);
       if (!mounted) return;
       final runs = results[0] as List<RunSummary>;
@@ -43,11 +50,33 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
       setState(() {
         _runs = runs;
         _prs = results[1] as List<PersonalRecord>;
+        _zones = results[2] as RunZones;
+        _vo2max = results[3] as List<RunVo2max>;
         _loading = false;
       });
     } catch (e, st) {
       debugPrint('[RunStats] load error: $e\n$st');
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<List<RunVo2max>> _loadVo2max() async {
+    try {
+      return await api.getRunVo2max();
+    } catch (e) {
+      debugPrint('[RunStats] VO2max: $e');
+      return [];
+    }
+  }
+
+  Future<RunZones> _loadZones() async {
+    // One week more than the charts show, whatever the timezone.
+    final since = DateTime.now().subtract(const Duration(days: 13 * 7));
+    try {
+      return await api.getRunZones(since.toIso8601String().substring(0, 10));
+    } catch (e) {
+      debugPrint('[RunStats] zones: $e');
+      return const RunZones();
     }
   }
 
@@ -83,14 +112,142 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
     return '$y-W${week.toString().padLeft(2, '0')}';
   }
 
+  static List<String> _lastWeeks() {
+    final now = DateTime.now();
+    return [
+      for (int i = 11; i >= 0; i--)
+        _weekKey(now.subtract(Duration(days: i * 7))),
+    ];
+  }
+
+  // ── Heart rate zones per week ──────────────────────────────────────────────
+  Widget _zonesPerWeek(BuildContext context) {
+    final zones = _zones.zones;
+    if (zones == null || _zones.seconds.isEmpty) return const SizedBox.shrink();
+    final weeks = _lastWeeks();
+    final byWeek = {for (final w in weeks) w: List.filled(5, 0)};
+    for (final run in _validRuns) {
+      final week = byWeek[_weekKey(run.startedAt.toLocal())];
+      final seconds = _zones.seconds[run.id];
+      if (week == null || seconds == null) continue;
+      for (var i = 0; i < 5; i++) {
+        week[i] += seconds[i];
+      }
+    }
+    final values = [for (final w in weeks) byWeek[w]!];
+    double hours(Iterable<int> seconds) =>
+        seconds.fold(0, (a, b) => a + b) / 3600;
+    final maxHours = values.map(hours).fold(0.0, math.max);
+    final total = [
+      for (var i = 0; i < 5; i++) values.fold(0, (sum, week) => sum + week[i]),
+    ];
+
+    return _Card(
+      title: 'Hours / week by heart rate zone',
+      header: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              for (var i = 0; i < 5; i++)
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: HrZoneLabel(zone: i),
+                ),
+              const Spacer(),
+              Text(
+                '${easyPercent(total)}% easy',
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Easy is Z1 and Z2, below ${zones.limits[1]} bpm. '
+            '${zones.note}',
+            style: const TextStyle(
+              fontSize: 11,
+              color: MontColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      child: BarChart(
+        BarChartData(
+          maxY: math.max(1, (maxHours * 1.1).ceilToDouble()),
+          barTouchData: BarTouchData(
+            touchTooltipData: BarTouchTooltipData(
+              fitInsideHorizontally: true,
+              fitInsideVertically: true,
+              getTooltipItem: (group, _, _, _) {
+                final week = values[group.x];
+                return BarTooltipItem(
+                  '${easyPercent(week)}% easy\n${[for (var i = 0; i < 5; i++) 'Z${i + 1} ${(week[i] / 60).round()} min'].join('\n')}',
+                  const TextStyle(fontSize: 11),
+                );
+              },
+            ),
+          ),
+          barGroups: [
+            for (final (x, week) in values.indexed)
+              BarChartGroupData(
+                x: x,
+                barRods: [
+                  BarChartRodData(
+                    toY: hours(week),
+                    width: 14,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(4),
+                    ),
+                    rodStackItems: [
+                      for (var i = 0; i < 5; i++)
+                        BarChartRodStackItem(
+                          hours(week.take(i)),
+                          hours(week.take(i + 1)),
+                          hrZoneColors[i],
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+          ],
+          titlesData: _weekTitles(weeks),
+          gridData: const FlGridData(show: true),
+          borderData: FlBorderData(show: false),
+        ),
+      ),
+    );
+  }
+
+  static FlTitlesData _weekTitles(List<String> weeks) => FlTitlesData(
+    leftTitles: AxisTitles(
+      sideTitles: SideTitles(
+        showTitles: true,
+        reservedSize: 36,
+        getTitlesWidget: (v, _) =>
+            Text(v.toStringAsFixed(0), style: const TextStyle(fontSize: 10)),
+      ),
+    ),
+    bottomTitles: AxisTitles(
+      sideTitles: SideTitles(
+        showTitles: true,
+        reservedSize: 24,
+        interval: 1,
+        getTitlesWidget: (v, _) {
+          final idx = v.toInt();
+          if (idx % 3 != 0) return const SizedBox.shrink();
+          final label = weeks[idx].substring(6); // "Www"
+          return Text(label, style: const TextStyle(fontSize: 9));
+        },
+      ),
+    ),
+    topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+    rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+  );
+
   // ── km/week bar chart ────────────────────────────────────────────────────────
   Widget _kmPerWeek(BuildContext context) {
-    // Collect last 12 weeks in order
-    final now = DateTime.now();
-    final weeks = <String>[];
-    for (int i = 11; i >= 0; i--) {
-      weeks.add(_weekKey(now.subtract(Duration(days: i * 7))));
-    }
+    final weeks = _lastWeeks();
     final kmMap = <String, double>{for (final w in weeks) w: 0};
     for (final run in _validRuns) {
       final k = _weekKey(run.startedAt.toLocal());
@@ -129,37 +286,7 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
               ],
             ),
           ),
-          titlesData: FlTitlesData(
-            leftTitles: AxisTitles(
-              sideTitles: SideTitles(
-                showTitles: true,
-                reservedSize: 36,
-                getTitlesWidget: (v, _) => Text(
-                  v.toStringAsFixed(0),
-                  style: const TextStyle(fontSize: 10),
-                ),
-              ),
-            ),
-            bottomTitles: AxisTitles(
-              sideTitles: SideTitles(
-                showTitles: true,
-                reservedSize: 24,
-                interval: 1,
-                getTitlesWidget: (v, _) {
-                  final idx = v.toInt();
-                  if (idx % 3 != 0) return const SizedBox.shrink();
-                  final label = weeks[idx].substring(6); // "Www"
-                  return Text(label, style: const TextStyle(fontSize: 9));
-                },
-              ),
-            ),
-            topTitles: const AxisTitles(
-              sideTitles: SideTitles(showTitles: false),
-            ),
-            rightTitles: const AxisTitles(
-              sideTitles: SideTitles(showTitles: false),
-            ),
-          ),
+          titlesData: _weekTitles(weeks),
           gridData: const FlGridData(show: true),
           borderData: FlBorderData(show: false),
         ),
@@ -437,34 +564,29 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
     );
   }
 
-  // ── VO₂max helpers ──────────────────────────────────────────────────────────
-  // ACSM running equation: VO₂ (ml/kg/min) = 0.2 × speed_m_per_min + 3.5 (flat)
-  // Scale to max: VO₂max ≈ VO₂_at_pace / (avg_hr / hr_max)
-  // Only valid for steady aerobic runs ≥ 15 min, ≥ 2 km, avg HR ≥ 100 bpm.
-  static double? _vo2maxForRun(RunSummary run, int hrMax) {
-    if (run.avgHr == null) return null;
-    if (run.durationS < 900 || run.distanceM < 2000) return null;
-    if (run.avgHr! < 100 || run.avgHr! >= hrMax) return null;
-    final speedMperMin = (run.distanceM / run.durationS) * 60.0;
-    final vo2AtPace = 0.2 * speedMperMin + 3.5;
-    return vo2AtPace / (run.avgHr! / hrMax);
+  /// Hard efforts are rare, so a value stands for this long.
+  static const _vo2maxWindow = Duration(days: 180);
+
+  /// Each run with its own VO₂max, oldest first.
+  List<(RunSummary, RunVo2max)> get _vo2maxPoints {
+    final byRun = {for (final v in _vo2max) v.runId: v};
+    return [
+      for (final run in _validRuns)
+        if (byRun[run.id] case final v?) (run, v),
+    ]..sort((a, b) => a.$1.startedAt.compareTo(b.$1.startedAt));
   }
 
-  int get _hrMax {
-    final vals = _validRuns.map((r) => r.maxHr ?? 0);
-    return vals.isEmpty ? 0 : vals.reduce(math.max);
-  }
-
-  List<(RunSummary, double)> get _vo2maxPoints {
-    final hrMax = _hrMax;
-    if (hrMax == 0) return [];
-    final sorted = _validRuns.toList()
-      ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
-    return sorted
-        .map((r) => (r, _vo2maxForRun(r, hrMax)))
-        .where((p) => p.$2 != null)
-        .map((p) => (p.$1, p.$2!))
-        .toList();
+  static double? _bestVo2max(
+    List<(RunSummary, RunVo2max)> points,
+    DateTime until,
+  ) {
+    final from = until.subtract(_vo2maxWindow);
+    return points
+        .where(
+          (p) => p.$1.startedAt.isAfter(from) && !p.$1.startedAt.isAfter(until),
+        )
+        .map((p) => p.$2.vo2max)
+        .fold<double?>(null, (a, b) => a == null ? b : math.max(a, b));
   }
 
   // ── VO₂max trend ────────────────────────────────────────────────────────────
@@ -475,14 +597,17 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
     final spots = pts
         .asMap()
         .entries
-        .map((e) => FlSpot(e.key.toDouble(), e.value.$2))
+        .map(
+          (e) =>
+              FlSpot(e.key.toDouble(), _bestVo2max(pts, e.value.$1.startedAt)!),
+        )
         .toList();
     final minY = spots.map((s) => s.y).fold(double.infinity, math.min);
     final maxY = spots.map((s) => s.y).fold(0.0, math.max);
     final pad = (maxY - minY) * 0.15;
 
     return _Card(
-      title: 'VO₂max estimate trend (ml/kg/min)',
+      title: 'VO₂max, best effort of the last 6 months',
       child: LineChart(
         LineChartData(
           minY: minY - pad,
@@ -502,7 +627,7 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
           lineBarsData: [
             LineChartBarData(
               spots: spots,
-              isCurved: true,
+              isCurved: false,
               color: Colors.teal,
               dotData: FlDotData(show: spots.length <= 30),
               barWidth: 2,
@@ -724,11 +849,11 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
     // Best VO₂max estimate
     final vo2pts = _vo2maxPoints;
     if (vo2pts.isNotEmpty) {
-      final best = vo2pts.reduce((a, b) => a.$2 > b.$2 ? a : b);
+      final best = vo2pts.reduce((a, b) => a.$2.vo2max > b.$2.vo2max ? a : b);
       records.add((
         '🫁',
         'Best VO₂max (ml/kg/min)',
-        best.$2.toStringAsFixed(1),
+        best.$2.vo2max.toStringAsFixed(1),
         fmtDate(best.$1.startedAt),
         best.$1.id,
       ));
@@ -818,10 +943,7 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
         ? null
         : hrsWithHr.fold(0, (s, r) => s + r.avgHr!) ~/ hrsWithHr.length;
 
-    final vo2pts = _vo2maxPoints;
-    final bestVo2 = vo2pts.isEmpty
-        ? null
-        : vo2pts.map((p) => p.$2).fold(0.0, math.max);
+    final vo2max = _bestVo2max(_vo2maxPoints, DateTime.now());
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -833,10 +955,10 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
           _StatChip(label: 'Total km', value: totalKm.toStringAsFixed(1)),
           _StatChip(label: 'Total hours', value: totalH.toStringAsFixed(1)),
           if (avgHr != null) _StatChip(label: 'Avg HR', value: '$avgHr bpm'),
-          if (bestVo2 != null)
+          if (vo2max != null)
             _StatChip(
-              label: 'Best VO₂max',
-              value: bestVo2.toStringAsFixed(1),
+              label: 'VO₂max',
+              value: vo2max.toStringAsFixed(1),
               unit: 'ml/kg/min',
             ),
         ],
@@ -861,6 +983,7 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
           _personalRecords(context),
           const Divider(),
           _kmPerWeek(context),
+          _zonesPerWeek(context),
           _paceTrend(context),
           _cadenceTrend(context),
           _strideTrend(context),
@@ -875,9 +998,10 @@ class _RunStatsScreenState extends State<RunStatsScreen> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.child});
+  const _Card({required this.title, required this.child, this.header});
 
   final String title;
+  final Widget? header;
   final Widget child;
 
   @override
@@ -896,6 +1020,7 @@ class _Card extends StatelessWidget {
                   context,
                 ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
               ),
+              if (header != null) ...[const SizedBox(height: 8), header!],
               const SizedBox(height: 12),
               SizedBox(height: 200, child: child),
             ],

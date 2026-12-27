@@ -55,6 +55,7 @@ mod tests {
             height_cm: Some(183),
             sex: Some("male".into()),
             weight_kg: Some(72.4),
+            ..Profile::default()
         };
         let bytes = encode(&profile);
         assert_eq!(&bytes[5..7], &1985u16.to_le_bytes());

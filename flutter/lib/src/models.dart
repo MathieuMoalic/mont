@@ -1,3 +1,5 @@
+import 'hr_zones.dart';
+
 class RunPoint {
   final double lat;
   final double lon;
@@ -87,6 +89,13 @@ class RunSummary {
 
 class RunDetail extends RunSummary {
   final List<RunPoint> route;
+  final HrZones? hrZones;
+
+  /// Seconds in zones 1 to 5.
+  final List<int> zoneSeconds;
+
+  /// Seconds since the start and heart rate, for a run without a track.
+  final List<(int, int)> hrSamples;
 
   RunDetail({
     required super.id,
@@ -107,6 +116,9 @@ class RunDetail extends RunSummary {
     super.calories,
     super.treadmill,
     required this.route,
+    this.hrZones,
+    this.zoneSeconds = const [],
+    this.hrSamples = const [],
   });
 
   factory RunDetail.fromJson(Map<String, dynamic> j) => RunDetail(
@@ -130,6 +142,14 @@ class RunDetail extends RunSummary {
     route: (j['route'] as List)
         .map((e) => RunPoint.fromJson(e as Map<String, dynamic>))
         .toList(),
+    hrZones: j['hr_zones'] == null
+        ? null
+        : HrZones.fromJson(j['hr_zones'] as Map<String, dynamic>),
+    zoneSeconds: ((j['hr_zones']?['seconds'] as List?) ?? const []).cast<int>(),
+    hrSamples: [
+      for (final s in (j['hr_samples'] as List?) ?? const [])
+        (s[0] as int, s[1] as int),
+    ],
   );
 }
 
@@ -190,14 +210,27 @@ class WatchProfile {
   /// `male`, `female` or `other`.
   final String? sex;
   final double? weightKg;
+  final int? maxHr;
 
-  WatchProfile({this.birthDate, this.heightCm, this.sex, this.weightKg});
+  /// Lowest heart rates of zones 2 to 5; null for shares of the maximum.
+  final List<int>? zoneLimits;
+
+  WatchProfile({
+    this.birthDate,
+    this.heightCm,
+    this.sex,
+    this.weightKg,
+    this.maxHr,
+    this.zoneLimits,
+  });
 
   factory WatchProfile.fromJson(Map<String, dynamic> j) => WatchProfile(
     birthDate: DateTime.tryParse(j['birth_date'] as String? ?? ''),
     heightCm: j['height_cm'] as int?,
     sex: j['sex'] as String?,
     weightKg: (j['weight_kg'] as num?)?.toDouble(),
+    maxHr: j['max_hr'] as int?,
+    zoneLimits: (j['zone_limits'] as List?)?.cast<int>(),
   );
 
   String? get birthDateText => birthDate?.toIso8601String().substring(0, 10);
@@ -206,15 +239,32 @@ class WatchProfile {
     'birth_date': birthDateText,
     'height_cm': heightCm,
     'sex': sex,
+    'max_hr': maxHr,
+    'zone_limits': zoneLimits,
   };
 
-  WatchProfile copyWith({DateTime? birthDate, int? heightCm, String? sex}) =>
-      WatchProfile(
-        birthDate: birthDate ?? this.birthDate,
-        heightCm: heightCm ?? this.heightCm,
-        sex: sex ?? this.sex,
-        weightKg: weightKg,
-      );
+  WatchProfile copyWith({
+    DateTime? birthDate,
+    int? heightCm,
+    String? sex,
+    int? maxHr,
+  }) => WatchProfile(
+    birthDate: birthDate ?? this.birthDate,
+    heightCm: heightCm ?? this.heightCm,
+    sex: sex ?? this.sex,
+    weightKg: weightKg,
+    maxHr: maxHr ?? this.maxHr,
+    zoneLimits: zoneLimits,
+  );
+
+  WatchProfile withZoneLimits(List<int>? limits) => WatchProfile(
+    birthDate: birthDate,
+    heightCm: heightCm,
+    sex: sex,
+    weightKg: weightKg,
+    maxHr: maxHr,
+    zoneLimits: limits,
+  );
 }
 
 /// A journal note, caffeine dose or alcoholic drink.
@@ -748,6 +798,59 @@ class DailyHealth {
     hrvRmssd: (j['hrv_rmssd'] as num?)?.toDouble(),
     steps: j['steps'] as int?,
   );
+}
+
+/// VO₂max estimated from a run's fastest stretch.
+class RunVo2max {
+  final int runId;
+  final double vo2max;
+  final double distanceM;
+  final double durationS;
+
+  RunVo2max.fromJson(Map<String, dynamic> j)
+    : runId = j['run_id'] as int,
+      vo2max = (j['vo2max'] as num).toDouble(),
+      distanceM = (j['distance_m'] as num).toDouble(),
+      durationS = (j['duration_s'] as num).toDouble();
+}
+
+/// One night's sleep, dated by the morning it ends.
+class SleepNight {
+  /// At midnight UTC, so that days are always 24 hours apart.
+  final DateTime date;
+
+  /// Minutes since the midnight before the night.
+  final int startMin;
+  final int endMin;
+  final int asleepMin;
+  final int deepMin;
+  final int lightMin;
+  final int remMin;
+  final int score;
+
+  SleepNight({
+    required this.date,
+    required this.startMin,
+    required this.endMin,
+    required this.asleepMin,
+    required this.deepMin,
+    required this.lightMin,
+    required this.remMin,
+    required this.score,
+  });
+
+  factory SleepNight.fromJson(Map<String, dynamic> j) => SleepNight(
+    date: DateTime.parse('${j['date']}T00:00:00Z'),
+    startMin: j['start_min'] as int,
+    endMin: j['end_min'] as int,
+    asleepMin: j['asleep_min'] as int,
+    deepMin: j['deep_min'] as int,
+    lightMin: j['light_min'] as int,
+    remMin: j['rem_min'] as int,
+    score: j['score'] as int,
+  );
+
+  String get dateText => date.toIso8601String().substring(0, 10);
 }
 
 class ExerciseHistoryPoint {

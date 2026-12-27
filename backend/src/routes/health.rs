@@ -67,6 +67,46 @@ pub async fn list_daily_health(
     Ok(Json(rows))
 }
 
+/// One night's sleep, dated by the morning it ends.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct SleepSummary {
+    pub date: String,
+    /// Minutes since the midnight before the night.
+    pub start_min: i64,
+    pub end_min: i64,
+    pub asleep_min: i64,
+    pub deep_min: i64,
+    pub light_min: i64,
+    pub rem_min: i64,
+    pub awake_min: i64,
+    pub score: i64,
+}
+
+/// `GET /health/sleep`: the longest session of each night, newest first.
+///
+/// # Errors
+/// Returns an error if the database query fails.
+pub async fn list_sleep(
+    State(state): State<AppState>,
+    Query(pagination): Query<Pagination>,
+) -> AppResult<Json<Vec<SleepSummary>>> {
+    // SQLite takes the other columns from the row that has the MAX. Noon of
+    // the wake-up day is on the same UTC date in every timezone up to +-12 h.
+    let nights = sqlx::query_as(
+        "SELECT date(midnight_ts + 43200, 'unixepoch') AS date, \
+                sleep_start_min AS start_min, sleep_end_min AS end_min, \
+                MAX(deep_min + light_min + rem_min) AS asleep_min, \
+                deep_min, light_min, rem_min, wake_min AS awake_min, score \
+         FROM sleep_sessions \
+         GROUP BY 1 ORDER BY 1 DESC LIMIT ? OFFSET ?",
+    )
+    .bind(pagination.limit)
+    .bind(pagination.offset)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(nights))
+}
+
 /// Upload a body picture for a given date. Auto-replaces if picture already exists.
 ///
 /// # Errors

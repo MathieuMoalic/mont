@@ -270,6 +270,26 @@ pub async fn upsert_ble_run(pool: &SqlitePool, workout: &BleWorkout) -> Result<(
     Ok(())
 }
 
+/// Keep the heart rate of a run without a track, unless it is already there.
+///
+/// # Errors
+/// Propagates sqlx errors.
+pub async fn add_run_hr(
+    pool: &SqlitePool,
+    source_file: &str,
+    samples: &[(i64, i64)],
+) -> Result<(), sqlx::Error> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE runs SET hr_json = ? WHERE source_file = ? AND hr_json IS NULL")
+        .bind(sqlx::types::Json(samples))
+        .bind(source_file)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Attach the parsed GPS route (and weather) to a BLE-imported run. When the
 /// summary distance was garbage (0), fill it from the route's haversine
 /// distance instead.
@@ -319,7 +339,8 @@ pub fn rfc3339_utc(ts: i64) -> String {
     )
 }
 
-/// Upsert sleep sessions and replace their stage rows.
+/// Upsert sleep sessions and replace their stage rows. The watch sends a night
+/// again each time it extends it; only the latest version is kept.
 ///
 /// # Errors
 /// Propagates sqlx errors.
@@ -328,6 +349,31 @@ pub async fn store_sleep_sessions(
     sessions: &[crate::ble::parsers::SleepSession],
 ) -> Result<(), sqlx::Error> {
     for s in sessions {
+        let asleep = u32::from(s.deep_min) + u32::from(s.light_min) + u32::from(s.rem_min);
+        // The watch also writes empty nights, with an end of 0xffff.
+        if asleep == 0 || s.sleep_end_min <= s.sleep_start_min {
+            continue;
+        }
+        let versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT ts FROM sleep_sessions WHERE midnight_ts = ? AND sleep_start_min = ?",
+        )
+        .bind(s.midnight_ts)
+        .bind(i64::from(s.sleep_start_min))
+        .fetch_all(pool)
+        .await?;
+        if versions.iter().any(|ts| *ts > s.ts) {
+            continue;
+        }
+        for ts in versions {
+            sqlx::query("DELETE FROM sleep_sessions WHERE ts = ?")
+                .bind(ts)
+                .execute(pool)
+                .await?;
+            sqlx::query("DELETE FROM sleep_stages WHERE session_ts = ?")
+                .bind(ts)
+                .execute(pool)
+                .await?;
+        }
         sqlx::query(
             "INSERT OR REPLACE INTO sleep_sessions \
              (ts, midnight_ts, sleep_start_min, sleep_end_min, avg_hr, score, \

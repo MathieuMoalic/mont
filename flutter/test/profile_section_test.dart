@@ -31,6 +31,25 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('183 cm'), findsOneWidget);
 
+        await tester.tap(find.text('Maximum heart rate'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextFormField), '195');
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+        expect(find.text('195 bpm'), findsOneWidget);
+
+        await tester.tap(find.text('Heart rate zones'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.widgetWithText(TextField, '137'), '160');
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Each must be higher'), findsOneWidget);
+        await tester.enterText(find.widgetWithText(TextField, '160'), '140');
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+        expect(find.text('Custom'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Sex'));
         await tester.tap(find.text('Sex'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Male'));
@@ -52,6 +71,8 @@ void main() {
       'birth_date': '1985-12-31',
       'height_cm': 183,
       'sex': 'male',
+      'max_hr': 195,
+      'zone_limits': [117, 140, 156, 176],
     });
   });
 
